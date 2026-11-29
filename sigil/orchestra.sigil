@@ -855,6 +855,12 @@ impl Run {
       return Err(RunError.InvalidTime);
     }
     self.last_ms = now_ms;
+    match self.state {
+      RunState.Paused => {
+        return Ok(None);
+      }
+      _ => {}
+    }
     let index = self.cursor;
     let step = match self.steps.get(self.cursor) {
       Some(value) => Some(value.clone()),

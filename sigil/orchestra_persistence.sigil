@@ -35,6 +35,7 @@ use orchestra.RunError;
 use orchestra.RunState;
 use orchestra.StepProgress;
 use orchestra.StepState;
+use orchestra.Target;
 use orchestra.Workflow;
 use orchestra.parse_workflow;
 
@@ -688,6 +689,72 @@ pub fn workflow_exists(store: &mut OrchestraStore, workflow_id: &String) -> Resu
   return Ok(opt.is_some());
 }
 
+fn targets_equal(a: &Target, b: &Target) -> Bool
+  intent "Compare two Target definitions for equality."
+  requires none
+  ensures none
+  effects none
+{
+  return match a {
+    Target.Summon(s1) => match b {
+      Target.Summon(s2) => s1 == s2,
+      _ => false,
+    },
+    Target.Queue(s1) => match b {
+      Target.Queue(s2) => s1 == s2,
+      _ => false,
+    },
+    Target.Http(s1) => match b {
+      Target.Http(s2) => s1 == s2,
+      _ => false,
+    },
+    Target.Process(p1, o1) => match b {
+      Target.Process(p2, o2) => p1 == p2 && o1 == o2,
+      _ => false,
+    },
+  };
+}
+
+fn workflows_match(a: &Workflow, b: &Workflow) -> Bool
+  intent "Check whether two workflow definitions have matching structure and step definitions."
+  requires none
+  ensures none
+  effects none
+{
+  if a.workflow_id() != b.workflow_id() {
+    return false;
+  }
+  let count = a.step_count();
+  if count != b.step_count() {
+    return false;
+  }
+  let mut i = 0;
+  while i < count {
+    match a.get_step(i) {
+      Some(s1) => {
+        match b.get_step(i) {
+          Some(s2) => {
+            if s1.step_id() != s2.step_id() {
+              return false;
+            }
+            if !targets_equal(&s1.execution_target(), &s2.execution_target()) {
+              return false;
+            }
+          }
+          None => {
+            return false;
+          }
+        }
+      }
+      None => {
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
 pub fn create_run(store: &mut OrchestraStore, run_id: &String, workflow: &Workflow, now_ms: Int) -> Result<Run, OrchestraStoreError>
   intent "Initialize and persist a new run for a workflow atomically."
   requires none
@@ -704,9 +771,23 @@ pub fn create_run(store: &mut OrchestraStore, run_id: &String, workflow: &Workfl
     return Err(OrchestraStoreError.DuplicateRunId);
   }
 
+  let wf_opt = get_row(&store.database, &mut tx, &"orch_workflows", &Value.StrVal(workflow.workflow_id()))?;
+  let mut effective_workflow = workflow.clone();
+  match wf_opt {
+    Some(_) => {
+      let stored_wf = load_workflow_in_tx(&store.database, &mut tx, &workflow.workflow_id())?;
+      if !workflows_match(&stored_wf, &workflow) {
+        let _ = tx_rollback(&mut tx, &mut store.database);
+        return Err(OrchestraStoreError.ConflictingDefinition);
+      }
+      effective_workflow = stored_wf;
+    }
+    None => {}
+  }
+
   let mut run_row = List.new();
   run_row.push(Value.StrVal(run_id.clone()));
-  run_row.push(Value.StrVal(workflow.workflow_id()));
+  run_row.push(Value.StrVal(effective_workflow.workflow_id()));
   run_row.push(Value.IntVal(0));
   run_row.push(Value.IntVal(0));
   run_row.push(Value.IntVal(0));
@@ -719,10 +800,10 @@ pub fn create_run(store: &mut OrchestraStore, run_id: &String, workflow: &Workfl
 
   let _ = rel_insert(&store.database, &mut tx, &"orch_runs", &run_row).map_err(|e| map_db_error(&e))?;
 
-  let count = workflow.step_count();
+  let count = effective_workflow.step_count();
   let mut i = 0;
   while i < count {
-    let step = workflow.get_step(i).ok_or(OrchestraStoreError.Corrupt)?;
+    let step = effective_workflow.get_step(i).ok_or(OrchestraStoreError.Corrupt)?;
     let step_id = step.step_id();
     let mut step_row = List.new();
     step_row.push(step_row_key(&run_id, i));
@@ -739,7 +820,7 @@ pub fn create_run(store: &mut OrchestraStore, run_id: &String, workflow: &Workfl
   }
 
   finish_tx(&mut store, &mut tx)?;
-  return Ok(Run.new_with_id(run_id.clone(), &workflow));
+  return Ok(Run.new_with_id(run_id.clone(), &effective_workflow));
 }
 
 pub fn poll_run(store: &mut OrchestraStore, run: &mut Run, now_ms: Int) -> Result<Option<Dispatch>, OrchestraStoreError>
