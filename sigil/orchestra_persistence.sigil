@@ -782,7 +782,10 @@ pub fn create_run(store: &mut OrchestraStore, run_id: &String, workflow: &Workfl
       }
       effective_workflow = stored_wf;
     }
-    None => {}
+    None => {
+      let _ = tx_rollback(&mut tx, &mut store.database);
+      return Err(OrchestraStoreError.NotFound);
+    }
   }
 
   let mut run_row = List.new();
@@ -975,10 +978,16 @@ pub fn complete_step(store: &mut OrchestraStore, run: &mut Run, index: Int, atte
   let mut output_payload = Bytes.new();
   let mut is_success = false;
   if completed {
-    match outcome {
-      Outcome.Success(b) => {
-        output_payload = b;
-        is_success = true;
+    let final_state = candidate.step_state(index).unwrap_or(StepState.Pending);
+    match final_state {
+      StepState.Succeeded => {
+        match outcome {
+          Outcome.Success(b) => {
+            output_payload = b;
+            is_success = true;
+          }
+          _ => {}
+        }
       }
       _ => {}
     }

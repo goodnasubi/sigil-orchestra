@@ -8,6 +8,7 @@ and workflow runs to completion (Succeeded).
 """
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -35,20 +36,31 @@ def run_durability_test(binary_path: str) -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env1,
-            text=True,
+            text=False,
         )
 
         ready = False
         start_time = time.time()
         timeout = 30.0
 
-        # Wait for ORCHESTRA_DURABILITY_READY signal on stdout
-        while time.time() - start_time < timeout:
-            line = proc1.stdout.readline()
-            if not line and proc1.poll() is not None:
+        # Wait for ORCHESTRA_DURABILITY_READY signal on stdout, bounded by the deadline
+        deadline = start_time + timeout
+        stdout_fd = proc1.stdout.fileno()
+        buf = b""
+        while not ready:
+            remaining = deadline - time.time()
+            if remaining <= 0:
                 break
-            if line:
-                stripped = line.strip()
+            rlist, _, _ = select.select([stdout_fd], [], [], remaining)
+            if not rlist:
+                break
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                stripped = raw.decode("utf-8", "replace").strip()
                 print(f"[Phase 1 output] {stripped}")
                 if "ORCHESTRA_DURABILITY_READY" in stripped:
                     ready = True
@@ -56,7 +68,8 @@ def run_durability_test(binary_path: str) -> None:
 
         if not ready:
             proc1.kill()
-            stderr = proc1.stderr.read()
+            proc1.wait()
+            stderr = proc1.stderr.read().decode("utf-8", "replace")
             print(f"Error: Phase 1 did not signal readiness within {timeout}s. stderr: {stderr}", file=sys.stderr)
             sys.exit(1)
 
