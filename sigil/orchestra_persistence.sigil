@@ -46,6 +46,7 @@ pub enum OrchestraStoreError {
   Run(RunError),
   DuplicateRunId,
   ConflictingDefinition,
+  TerminalRun,
   NotFound,
   Corrupt,
   Stopped,
@@ -568,8 +569,12 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
   if size > 524288 {
     return Err(OrchestraStoreError.Definition(DefinitionError.TooLarge));
   }
+  let parsed = parse_workflow(payload).map_err(|e| OrchestraStoreError.Definition(e))?;
+  let id = parsed.workflow_id();
+  if id != workflow.workflow_id() || parsed.step_count() != workflow.step_count() {
+    return Err(OrchestraStoreError.ConflictingDefinition);
+  }
   let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
-  let id = workflow.workflow_id();
 
   let existing = get_row(&store.database, &mut tx, &"orch_workflows", &Value.StrVal(id.clone()))?;
   match existing {
@@ -605,7 +610,7 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
 
   let mut wf_row = List.new();
   wf_row.push(Value.StrVal(id.clone()));
-  wf_row.push(Value.IntVal(workflow.step_count()));
+  wf_row.push(Value.IntVal(parsed.step_count()));
   wf_row.push(Value.IntVal(size));
   wf_row.push(Value.IntVal(now));
 
@@ -1172,6 +1177,11 @@ pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> R
   }
   let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
   let run_row = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+  let persisted_status = int_at(&run_row, 2)?;
+  if persisted_status == 3 || persisted_status == 5 {
+    let _ = tx_rollback(&mut tx, &mut store.database);
+    return Err(OrchestraStoreError.TerminalRun);
+  }
   let wf_name = str_at(&run_row, 1)?;
   let run_attempt = int_at(&run_row, 4)?;
   let run_since = int_at(&run_row, 5)?;

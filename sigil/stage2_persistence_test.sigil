@@ -118,6 +118,14 @@ fn test_schema_and_workflow(dir: &String) -> Result<Bool, Int>
   let save_conflict_res = save_workflow(&mut store, &wf_conflict, &conflict_payload, 110);
   check_bool(save_conflict_res.is_err(), 113)?;
 
+  // Payload must parse and match the supplied workflow:
+  let bad_json = "{".as_bytes();
+  check_bool(save_workflow(&mut store, &wf, &bad_json, 110).is_err(), 115)?;
+  let other_payload = "{\"workflow_id\":\"wf-other\",\"steps\":[{\"step_id\":\"s\",\"target\":{\"type\":\"summon\",\"name\":\"s\"}}]}".as_bytes();
+  check_bool(save_workflow(&mut store, &wf, &other_payload, 110).is_err(), 116)?;
+  let other_exists = check_res(workflow_exists(&mut store, &"wf-other"), 117)?;
+  check_bool(!other_exists, 118)?;
+
   // Idempotent re-save of identical payload succeeds:
   check_res(save_workflow(&mut store, &wf, &json_payload, 110), 114)?;
 
@@ -287,6 +295,11 @@ fn test_cancel_persistence(dir: &String) -> Result<Bool, Int>
 
   let info = check_res(get_run_info(&mut store, &"run-can-1"), 410)?;
   check_bool(info.run_status() == RunState.Cancelled, 411)?;
+
+  // Terminal runs must not be recovered or have their status rewritten:
+  check_bool(resume_run(&mut store, &"run-can-1", 4030).is_err(), 412)?;
+  let info2 = check_res(get_run_info(&mut store, &"run-can-1"), 413)?;
+  check_bool(info2.run_status() == RunState.Cancelled, 414)?;
 
   let _ = close_orchestra_store(store);
   return Ok(true);
