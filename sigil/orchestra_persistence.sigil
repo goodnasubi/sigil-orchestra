@@ -569,7 +569,7 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
   if size > 524288 {
     return Err(OrchestraStoreError.Definition(DefinitionError.TooLarge));
   }
-  let parsed = parse_workflow(payload).map_err(|e| OrchestraStoreError.Definition(e))?;
+  let parsed = parse_workflow(&payload).map_err(|e| OrchestraStoreError.Definition(e))?;
   let id = parsed.workflow_id();
   if id != workflow.workflow_id() || parsed.step_count() != workflow.step_count() {
     return Err(OrchestraStoreError.ConflictingDefinition);
