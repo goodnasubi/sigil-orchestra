@@ -1,0 +1,348 @@
+module stage1_test
+  targets server
+  trust none
+
+use orchestra.DefinitionError;
+use orchestra.Failure;
+use orchestra.Outcome;
+use orchestra.Run;
+use orchestra.RunError;
+use orchestra.RunState;
+use orchestra.StepState;
+use orchestra.Target;
+use orchestra.Workflow;
+use orchestra.parse_workflow;
+
+fn workflow() -> Result<Workflow, DefinitionError>
+  intent "Load a reversed DAG with one dependency."
+  requires none
+  ensures none
+  effects none
+{
+  return parse_workflow(&"{\"workflow_id\":\"demo\",\"steps\":[{\"step_id\":\"publish\",\"depends_on\":[\"prepare\"],\"target\":{\"type\":\"queue\",\"name\":\"publish\"},\"input\":{\"value\":\"$.steps.prepare.output.value\"}},{\"step_id\":\"prepare\",\"target\":{\"type\":\"summon\",\"name\":\"prepare\"},\"timeout_seconds\":1,\"retry\":{\"max_retries\":2,\"initial_delay_ms\":10,\"backoff_factor\":3}}]}".as_bytes());
+}
+
+fn success(definition: &Workflow) -> Bool
+  intent "Mock two successful steps and verify dispatch order and output."
+  requires none
+  ensures none
+  effects none
+{
+  if definition.workflow_id() != "demo" || definition.input(1).is_none() {
+    return false;
+  }
+  let mut run = Run.new(&definition);
+  match run.status() {
+    RunState.Pending => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.poll(0) {
+    Ok(Some(first)) => {
+      let step = first.definition();
+      if first.index() != 0 || first.attempt_number() != 1 || step.step_id() != "prepare" {
+        return false;
+      }
+      match step.execution_target() {
+        Target.Summon(name) => {
+          if name != "prepare" {
+            return false;
+          }
+        }
+        _ => {
+          return false;
+        }
+      }
+    }
+    _ => {
+      return false;
+    }
+  }
+  match run.poll(1) {
+    Ok(None) => {}
+    _ => {
+      return false;
+    }
+  }
+  if !run.complete(0, 1, Outcome.Success("{\"value\":42}".as_bytes()), 2).unwrap_or(false) {
+    return false;
+  }
+  match run.poll(2) {
+    Ok(Some(second)) => {
+      if second.index() != 1 || second.attempt_number() != 1 || second.definition().step_id() != "publish" {
+        return false;
+      }
+    }
+    _ => {
+      return false;
+    }
+  }
+  if !run.complete(1, 1, Outcome.Success("null".as_bytes()), 3).unwrap_or(false) {
+    return false;
+  }
+  match run.status() {
+    RunState.Succeeded => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.step_state(0) {
+    Some(StepState.Succeeded) => {}
+    _ => {
+      return false;
+    }
+  }
+  return run.output(0).unwrap_or(Bytes.new()) == "{\"value\":42}".as_bytes();
+}
+
+fn dependency_failure(definition: &Workflow) -> Bool
+  intent "Verify that a permanent prerequisite failure skips the dependent."
+  requires none
+  ensures none
+  effects none
+{
+  let mut run = Run.new(&definition);
+  run.poll(0);
+  run.complete(0, 1, Outcome.PermanentFailure, 0);
+  match run.step_state(0) {
+    Some(StepState.Failed(Failure.Permanent)) => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.step_state(1) {
+    Some(StepState.Skipped) => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.status() {
+    RunState.Failed => {}
+    _ => {
+      return false;
+    }
+  }
+  return match run.poll(10000) {
+    Ok(None) => true,
+    _ => false,
+  };
+}
+
+fn timeout(definition: &Workflow) -> Bool
+  intent "Verify timeout precedence, retry attempts and late completion rejection."
+  requires none
+  ensures none
+  effects none
+{
+  let mut run = Run.new(&definition);
+  run.poll(0);
+  run.poll(999);
+  match run.step_state(0) {
+    Some(StepState.Running) => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.complete(0, 1, Outcome.Success("null".as_bytes()), 1000) {
+    Ok(false) => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.step_state(0) {
+    Some(StepState.RetryWait) => {}
+    _ => {
+      return false;
+    }
+  }
+  run.poll(1010);
+  match run.complete(0, 1, Outcome.Success("null".as_bytes()), 1011) {
+    Err(RunError.StaleAttempt) => {}
+    _ => {
+      return false;
+    }
+  }
+  run.poll(2010);
+  run.poll(2040);
+  run.poll(3040);
+  return match run.step_state(0) {
+    Some(StepState.Failed(Failure.Timeout)) => true,
+    _ => false,
+  };
+}
+
+fn attempt_at(run: &mut Run, now_ms: Int, attempt: Int) -> Bool
+  intent "Check a newly dispatched attempt."
+  requires none
+  ensures none
+  effects none
+{
+  match run.poll(now_ms) {
+    Ok(Some(dispatch)) => {
+      return dispatch.attempt_number() == attempt;
+    }
+    _ => {}
+  }
+  return false;
+}
+
+fn backoff(definition: &Workflow) -> Bool
+  intent "Verify retry waits of 10 and 30 ms and exhaustion after three attempts."
+  requires none
+  ensures none
+  effects none
+{
+  let mut run = Run.new(&definition);
+  if !attempt_at(&mut run, 0, 1) {
+    return false;
+  }
+  run.complete(0, 1, Outcome.TransientFailure, 2);
+  match run.poll(11) {
+    Ok(None) => {}
+    _ => {
+      return false;
+    }
+  }
+  if !attempt_at(&mut run, 12, 2) {
+    return false;
+  }
+  run.complete(0, 2, Outcome.TransientFailure, 13);
+  match run.poll(42) {
+    Ok(None) => {}
+    _ => {
+      return false;
+    }
+  }
+  if !attempt_at(&mut run, 43, 3) {
+    return false;
+  }
+  match run.poll(42) {
+    Err(RunError.InvalidTime) => {}
+    _ => {
+      return false;
+    }
+  }
+  run.complete(0, 3, Outcome.TransientFailure, 43);
+  return match run.step_state(0) {
+    Some(StepState.Failed(Failure.Transient)) => true,
+    _ => false,
+  };
+}
+
+fn invalid_definitions() -> Bool
+  intent "Reject cycles, dangling edges and invalid schema fields."
+  requires none
+  ensures none
+  effects none
+{
+  match parse_workflow(&"{\"workflow_id\":\"cycle\",\"steps\":[{\"step_id\":\"a\",\"depends_on\":[\"b\"],\"target\":{\"type\":\"queue\",\"name\":\"q\"}},{\"step_id\":\"b\",\"depends_on\":[\"a\"],\"target\":{\"type\":\"queue\",\"name\":\"q\"}}]}".as_bytes()) {
+    Err(DefinitionError.Cycle) => {}
+    _ => {
+      return false;
+    }
+  }
+  match parse_workflow(&"{\"workflow_id\":\"missing\",\"steps\":[{\"step_id\":\"a\",\"depends_on\":[\"b\"],\"target\":{\"type\":\"queue\",\"name\":\"q\"}}]}".as_bytes()) {
+    Err(DefinitionError.UnknownDependency) => {}
+    _ => {
+      return false;
+    }
+  }
+  match parse_workflow(&"{\"workflow_id\":\"bad\",\"steps\":[{\"step_id\":\"a\",\"target\":{\"type\":\"queue\",\"name\":\"q\"},\"timeout_seconds\":3601}]}".as_bytes()) {
+    Err(DefinitionError.InvalidSchema) => {}
+    _ => {
+      return false;
+    }
+  }
+  return match parse_workflow(&"{".as_bytes()) {
+    Err(DefinitionError.InvalidJson) => true,
+    _ => false,
+  };
+}
+
+fn definition_limits() -> Bool
+  intent "Verify both sides of the 64-step and 512 KiB limits."
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = "{\"workflow_id\":\"limits\",\"steps\":[".as_bytes();
+  let mut i = 0;
+  while i < 64 {
+    if i > 0 {
+      bytes.push(44);
+    }
+    bytes.extend(&"{\"step_id\":\"step-".as_bytes());
+    bytes.push(48 + i / 10);
+    bytes.push(48 + i % 10);
+    bytes.extend(&"\",\"target\":{\"type\":\"queue\",\"name\":\"q\"}}".as_bytes());
+    i = i + 1;
+  }
+  let mut extra = bytes.clone();
+  extra.extend(&",{\"step_id\":\"extra\",\"target\":{\"type\":\"queue\",\"name\":\"q\"}}]}".as_bytes());
+  match parse_workflow(&extra) {
+    Err(DefinitionError.TooManySteps) => {}
+    _ => {
+      return false;
+    }
+  }
+  bytes.extend(&"]}".as_bytes());
+  if parse_workflow(&bytes).is_err() {
+    return false;
+  }
+  // Append JSON whitespace in doubling chunks to exercise the exact byte limit.
+  let mut padding = " ".as_bytes();
+  while bytes.byte_len() + padding.byte_len() <= 524288 {
+    bytes.extend(&padding);
+    let copy = padding.clone();
+    padding.extend(&copy);
+  }
+  let remaining = 524288 - bytes.byte_len();
+  bytes.extend(&padding.slice(0, remaining).unwrap_or(Bytes.new()));
+  if parse_workflow(&bytes).is_err() {
+    return false;
+  }
+  bytes.push(32);
+  return match parse_workflow(&bytes) {
+    Err(DefinitionError.TooLarge) => true,
+    _ => false,
+  };
+}
+
+pub fn main() -> Int
+  intent "Return a case number on failure, or zero on success."
+  requires none
+  ensures none
+  effects none
+{
+  let definition = match workflow() {
+    Ok(value) => Some(value),
+    Err(ignored) => None,
+  };
+  match definition {
+    Some(value) => {
+      if !success(&value) {
+        return 2;
+      }
+      if !dependency_failure(&value) {
+        return 3;
+      }
+      if !timeout(&value) {
+        return 4;
+      }
+      if !backoff(&value) {
+        return 5;
+      }
+    }
+    None => {
+      return 1;
+    }
+  }
+  if !invalid_definitions() {
+    return 6;
+  }
+  if !definition_limits() {
+    return 7;
+  }
+  return 0;
+}
