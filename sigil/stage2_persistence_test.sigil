@@ -112,6 +112,15 @@ fn test_schema_and_workflow(dir: &String) -> Result<Bool, Int>
   check_bool(loaded_wf.workflow_id() == "wf-demo", 110)?;
   check_bool(loaded_wf.step_count() == 2, 111)?;
 
+  // Conflicting definition replacement must be rejected:
+  let conflict_payload = "{\"workflow_id\":\"wf-demo\",\"steps\":[{\"step_id\":\"stepX\",\"target\":{\"type\":\"summon\",\"name\":\"stepX\"}}]}".as_bytes();
+  let wf_conflict = check_res(parse_workflow(&conflict_payload), 112)?;
+  let save_conflict_res = save_workflow(&mut store, &wf_conflict, &conflict_payload, 110);
+  check_bool(save_conflict_res.is_err(), 113)?;
+
+  // Idempotent re-save of identical payload succeeds:
+  check_res(save_workflow(&mut store, &wf, &json_payload, 110), 114)?;
+
   let _ = close_orchestra_store(store);
   return Ok(true);
 }
@@ -316,6 +325,126 @@ fn test_wal_sync_fault(dir: &String) -> Result<Bool, Int>
   return Ok(true);
 }
 
+fn test_timeout_transition_persistence(dir: &String) -> Result<Bool, Int>
+  intent "Test timeout in complete_step persists Failed/RetryWait state even when returning false."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 801)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-timeout\",\"steps\":[{\"step_id\":\"stepT\",\"timeout_seconds\":1,\"retry\":{\"max_retries\":0},\"target\":{\"type\":\"summon\",\"name\":\"stepT\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 802)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 803)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-timeout-1", &wf, 1000), 804)?;
+  let d = check_opt(check_res(poll_run(&mut store, &mut run, 1000), 805)?, 806)?;
+  check_bool(d.index() == 0, 807)?;
+
+  let comp = check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.TransientFailure, 2500), 808)?;
+  check_bool(!comp, 809)?;
+
+  check_bool(run.status() == RunState.Failed, 810)?;
+
+  let info = check_res(get_run_info(&mut store, &"run-timeout-1"), 811)?;
+  check_bool(info.run_status() == RunState.Failed, 812)?;
+
+  let running = check_res(find_running_runs(&mut store), 814)?;
+  let mut i = 0;
+  let mut found_timed_out = false;
+  while i < running.len() {
+    match running.get(i) {
+      Some(id) => {
+        if id == "run-timeout-1" {
+          found_timed_out = true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  check_bool(!found_timed_out, 815)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_retry_backoff_recovery(dir: &String) -> Result<Bool, Int>
+  intent "Test resume_run restores accumulated attempt count and retry delay backoff schedule."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 831)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-retry\",\"steps\":[{\"step_id\":\"stepR\",\"retry\":{\"initial_delay_ms\":1000,\"max_retries\":2},\"target\":{\"type\":\"summon\",\"name\":\"stepR\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 832)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 833)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-retry-1", &wf, 1000), 834)?;
+
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut run, 1000), 835)?, 836)?;
+  check_bool(d1.attempt_number() == 1, 837)?;
+  check_bool(d1.step_run_id() == "run-retry-1:stepR:1", 838)?;
+
+  let _ = check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.TransientFailure, 1050), 839)?;
+  let st_retry = check_opt(run.step_state(0), 840)?;
+  check_bool(st_retry == StepState.RetryWait, 841)?;
+  check_bool(run.attempt_count() == 1, 842)?;
+  check_bool(run.retry_delay_ms() == 1000, 843)?;
+
+  let mut resumed = check_res(resume_run(&mut store, &"run-retry-1", 1500), 845)?;
+  check_bool(resumed.attempt_count() == 1, 846)?;
+  check_bool(resumed.retry_delay_ms() == 1000, 847)?;
+  let st_resumed = check_opt(resumed.step_state(0), 848)?;
+  check_bool(st_resumed == StepState.RetryWait, 849)?;
+
+  let d_too_early = check_res(poll_run(&mut store, &mut resumed, 1500), 850)?;
+  check_bool(d_too_early.is_none(), 851)?;
+
+  let d2 = check_opt(check_res(poll_run(&mut store, &mut resumed, 2100), 852)?, 853)?;
+  check_bool(d2.attempt_number() == 2, 854)?;
+  check_bool(d2.step_run_id() == "run-retry-1:stepR:2", 855)?;
+
+  let out2 = "{\"ok\":true}".as_bytes();
+  let comp2 = check_res(complete_step(&mut store, &mut resumed, 0, 2, Outcome.Success(out2), 2150), 856)?;
+  check_bool(comp2, 857)?;
+  check_bool(resumed.status() == RunState.Succeeded, 858)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_atomic_in_memory_transitions(dir: &String) -> Result<Bool, Int>
+  intent "Test in-memory run is not mutated when transaction/commit fails."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 871)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-atomic\",\"steps\":[{\"step_id\":\"stepA\",\"target\":{\"type\":\"summon\",\"name\":\"stepA\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 872)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 873)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-atomic-1", &wf, 1000), 874)?;
+
+  let mut io = new_io_state();
+  io.faults.push(io_fault(1, op_wal_sync(), act_fail_io()));
+  let _ = set_io(&mut store, io);
+
+  let poll_res = poll_run(&mut store, &mut run, 1010);
+  check_bool(poll_res.is_err(), 875)?;
+
+  check_bool(run.status() == RunState.Pending, 876)?;
+  let st_pending = check_opt(run.step_state(0), 877)?;
+  check_bool(st_pending == StepState.Pending, 878)?;
+  check_bool(run.attempt_count() == 0, 879)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
 fn durability_phase1(dir: &String) -> Result<Bool, Int>
   intent "Execute phase 1 of process force-kill durability test: step 0 succeeds, step 1 enters Running, then signal readiness."
   requires none
@@ -474,6 +603,36 @@ pub fn main() -> Int
     }
     Err(code) => {
       console.log(&"test_wal_sync_fault failed");
+      return code;
+    }
+  }
+
+  match test_timeout_transition_persistence(&dir) {
+    Ok(_) => {
+      console.log(&"test_timeout_transition_persistence passed");
+    }
+    Err(code) => {
+      console.log(&"test_timeout_transition_persistence failed");
+      return code;
+    }
+  }
+
+  match test_retry_backoff_recovery(&dir) {
+    Ok(_) => {
+      console.log(&"test_retry_backoff_recovery passed");
+    }
+    Err(code) => {
+      console.log(&"test_retry_backoff_recovery failed");
+      return code;
+    }
+  }
+
+  match test_atomic_in_memory_transitions(&dir) {
+    Ok(_) => {
+      console.log(&"test_atomic_in_memory_transitions passed");
+    }
+    Err(code) => {
+      console.log(&"test_atomic_in_memory_transitions failed");
       return code;
     }
   }
