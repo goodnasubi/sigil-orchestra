@@ -397,6 +397,24 @@ impl Workflow {
     }
     return None;
   }
+
+  pub fn step_count(self: &Workflow) -> Int
+    intent "Return the number of steps in the workflow."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.ordered_steps.len();
+  }
+
+  pub fn get_step(self: &Workflow, index: Int) -> Option<Step>
+    intent "Return a step by its topological index."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.ordered_steps.get(index).map(|s| s.clone());
+  }
 }
 
 impl Step {
@@ -441,6 +459,8 @@ pub enum RunState {
   Running,
   Succeeded,
   Failed,
+  Paused,
+  Cancelled,
 }
 
 pub enum RunError {
@@ -458,6 +478,7 @@ pub struct Dispatch {
   step_index: Int,
   attempt: Int,
   step: Step,
+  step_run_identifier: String,
 }
 
 impl Dispatch {
@@ -487,13 +508,43 @@ impl Dispatch {
   {
     return self.step.clone();
   }
+
+  pub fn step_run_id(self: &Dispatch) -> String
+    intent "Return the unique step run identifier for idempotency."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.step_run_identifier.clone();
+  }
 }
 
 pub struct StepProgress {
   status: StepState,
 }
 
+impl StepProgress {
+  pub fn new(status: StepState) -> StepProgress
+    intent "Create a step progress entry."
+    requires none
+    ensures none
+    effects none
+  {
+    return StepProgress { status: status };
+  }
+
+  pub fn step_status(self: &StepProgress) -> StepState
+    intent "Read the step state."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.status.clone();
+  }
+}
+
 pub struct Run {
+  id: String,
   steps: List<Step>,
   states: List<StepProgress>,
   outputs: List<Bytes>,
@@ -506,9 +557,59 @@ pub struct Run {
   last_ms: Int,
 }
 
+fn int_to_str(val: Int) -> String
+  intent "Convert a positive integer to a decimal string."
+  requires none
+  ensures none
+  effects none
+{
+  if val == 0 {
+    return "0";
+  }
+  let mut v = val;
+  let mut digits = Bytes.new();
+  while v > 0 {
+    let d = v % 10;
+    digits.push(48 + d);
+    v = v / 10;
+  }
+  let mut rev = Bytes.new();
+  let d_len = digits.byte_len();
+  let mut i = d_len - 1;
+  while i >= 0 {
+    rev.push(digits.get(i).unwrap_or(0));
+    i = i - 1;
+  }
+  return rev.to_string_utf8().unwrap_or("0");
+}
+
+fn make_step_run_id(run_id: &String, step_id: &String, attempt: Int) -> String
+  intent "Format run_id:step_id:attempt as a unique identifier."
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  bytes.extend(&run_id.as_bytes());
+  bytes.push(58);
+  bytes.extend(&step_id.as_bytes());
+  bytes.push(58);
+  bytes.extend(&int_to_str(attempt).as_bytes());
+  return bytes.to_string_utf8().unwrap_or("");
+}
+
 impl Run {
   pub fn new(workflow: &Workflow) -> Run
     intent "Initialize a run in validated topological order."
+    requires none
+    ensures none
+    effects none
+  {
+    return Run.new_with_id(workflow.workflow_id(), &workflow);
+  }
+
+  pub fn new_with_id(id: String, workflow: &Workflow) -> Run
+    intent "Initialize a run with an explicit run ID."
     requires none
     ensures none
     effects none
@@ -520,7 +621,161 @@ impl Run {
       states.push(StepProgress { status: StepState.Pending });
       i = i + 1;
     }
-    return Run { steps: steps, states: states, outputs: List.new(), output_bytes: 0, state: RunState.Pending, cursor: 0, attempt: 0, since_ms: 0, delay_ms: 0, last_ms: 0 };
+    return Run { id: id, steps: steps, states: states, outputs: List.new(), output_bytes: 0, state: RunState.Pending, cursor: 0, attempt: 0, since_ms: 0, delay_ms: 0, last_ms: 0 };
+  }
+
+  pub fn restore_run(id: String, workflow: &Workflow, states: List<StepProgress>, outputs: List<Bytes>, output_bytes: Int, run_state: RunState, cursor: Int, attempt: Int, since_ms: Int, delay_ms: Int, last_ms: Int) -> Run
+    intent "Restore a run from persisted state."
+    requires none
+    ensures none
+    effects none
+  {
+    return Run { id: id, steps: workflow.steps(), states: states, outputs: outputs, output_bytes: output_bytes, state: run_state, cursor: cursor, attempt: attempt, since_ms: since_ms, delay_ms: delay_ms, last_ms: last_ms };
+  }
+
+  pub fn run_id(self: &Run) -> String
+    intent "Return the run ID."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.id.clone();
+  }
+
+  pub fn cursor_index(self: &Run) -> Int
+    intent "Return the current step cursor index."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.cursor;
+  }
+
+  pub fn attempt_count(self: &Run) -> Int
+    intent "Return the current attempt number."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.attempt;
+  }
+
+  pub fn elapsed_since_ms(self: &Run) -> Int
+    intent "Return the since timestamp in milliseconds."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.since_ms;
+  }
+
+  pub fn retry_delay_ms(self: &Run) -> Int
+    intent "Return the delay duration in milliseconds."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.delay_ms;
+  }
+
+  pub fn last_seen_ms(self: &Run) -> Int
+    intent "Return the last seen timestamp in milliseconds."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.last_ms;
+  }
+
+  pub fn total_output_bytes(self: &Run) -> Int
+    intent "Return the total output bytes accumulated."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.output_bytes;
+  }
+
+  pub fn step_count(self: &Run) -> Int
+    intent "Return the total number of steps in this run."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.steps.len();
+  }
+
+  pub fn cancel(self: &mut Run, now_ms: Int) -> Bool
+    intent "Cancel the run if not already finished."
+    requires none
+    ensures none
+    effects none
+  {
+    if now_ms < self.last_ms {
+      return false;
+    }
+    self.last_ms = now_ms;
+    match self.state {
+      RunState.Succeeded => {
+        return false;
+      }
+      RunState.Failed => {
+        return false;
+      }
+      RunState.Cancelled => {
+        return false;
+      }
+      _ => {}
+    }
+    self.state = RunState.Cancelled;
+    let mut i = self.cursor;
+    while i < self.steps.len() {
+      self.set_step_state(i, StepState.Skipped);
+      i = i + 1;
+    }
+    return true;
+  }
+
+  pub fn pause(self: &mut Run, now_ms: Int) -> Bool
+    intent "Pause an active run."
+    requires none
+    ensures none
+    effects none
+  {
+    if now_ms < self.last_ms {
+      return false;
+    }
+    self.last_ms = now_ms;
+    match self.state {
+      RunState.Running => {
+        self.state = RunState.Paused;
+        return true;
+      }
+      _ => {
+        return false;
+      }
+    }
+  }
+
+  pub fn resume_from_pause(self: &mut Run, now_ms: Int) -> Bool
+    intent "Resume a paused run."
+    requires none
+    ensures none
+    effects none
+  {
+    if now_ms < self.last_ms {
+      return false;
+    }
+    self.last_ms = now_ms;
+    match self.state {
+      RunState.Paused => {
+        self.state = RunState.Running;
+        return true;
+      }
+      _ => {
+        return false;
+      }
+    }
   }
 
   pub fn status(self: &Run) -> RunState
@@ -628,7 +883,7 @@ impl Run {
         self.since_ms = now_ms;
         self.state = RunState.Running;
         self.set_step_state(index, StepState.Running);
-        return Ok(Some(Dispatch { step_index: self.cursor, attempt: self.attempt, step: value }));
+        return Ok(Some(Dispatch { step_index: self.cursor, attempt: self.attempt, step: value.clone(), step_run_identifier: make_step_run_id(&self.id, &value.id, self.attempt) }));
       }
       None => {}
     }

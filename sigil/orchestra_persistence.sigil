@@ -1,0 +1,1211 @@
+module orchestra_persistence
+  targets server
+  trust none
+
+use db.database.Database;
+use db.database.Tx;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.database.tx_rollback;
+use db.error.DbError;
+use db.error.error_kind_name;
+use db.iohook.IoState;
+use db.relation.ScanOrder;
+use db.relation.column;
+use db.relation.rel_create_index;
+use db.relation.rel_create_table;
+use db.relation.rel_get;
+use db.relation.rel_index_exists;
+use db.relation.rel_insert;
+use db.relation.rel_replace;
+use db.relation.rel_scan;
+use db.relation.rel_table_exists;
+use db.types.Value;
+use db.types.tag_bytes;
+use db.types.tag_int;
+use db.types.tag_str;
+use orchestra.DefinitionError;
+use orchestra.Dispatch;
+use orchestra.Failure;
+use orchestra.Outcome;
+use orchestra.Run;
+use orchestra.RunError;
+use orchestra.RunState;
+use orchestra.StepProgress;
+use orchestra.StepState;
+use orchestra.Workflow;
+use orchestra.parse_workflow;
+
+pub enum OrchestraStoreError {
+  Db(String),
+  CommitUnknown,
+  Definition(DefinitionError),
+  Run(RunError),
+  DuplicateRunId,
+  NotFound,
+  Corrupt,
+  Stopped,
+}
+
+pub struct RunInfo {
+  id: String,
+  workflow_id: String,
+  status: RunState,
+  cursor: Int,
+  attempt: Int,
+  output_bytes: Int,
+  created_at: Int,
+  updated_at: Int,
+}
+
+impl RunInfo {
+  pub fn run_id(self: &RunInfo) -> String
+    intent "Return the run ID."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.id.clone();
+  }
+
+  pub fn workflow_name(self: &RunInfo) -> String
+    intent "Return the workflow ID."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.workflow_id.clone();
+  }
+
+  pub fn run_status(self: &RunInfo) -> RunState
+    intent "Return the run status."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.status.clone();
+  }
+
+  pub fn cursor_step(self: &RunInfo) -> Int
+    intent "Return current cursor."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.cursor;
+  }
+
+  pub fn attempt_count(self: &RunInfo) -> Int
+    intent "Return current attempt."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.attempt;
+  }
+
+  pub fn total_output_bytes(self: &RunInfo) -> Int
+    intent "Return output bytes."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.output_bytes;
+  }
+
+  pub fn created_time_ms(self: &RunInfo) -> Int
+    intent "Return created timestamp."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.created_at;
+  }
+
+  pub fn updated_time_ms(self: &RunInfo) -> Int
+    intent "Return updated timestamp."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.updated_at;
+  }
+}
+
+pub struct OrchestraStore {
+  database: Database,
+  stopped: Bool,
+}
+
+fn map_db_error(error: &DbError) -> OrchestraStoreError
+  intent "Translate a sigil-db core error."
+  requires none
+  ensures none
+  effects none
+{
+  return match error {
+    DbError.CommitUnknown(_) => OrchestraStoreError.CommitUnknown,
+    _ => OrchestraStoreError.Db(error_kind_name(&error)),
+  };
+}
+
+fn int_at(row: &List<Value>, index: Int) -> Result<Int, OrchestraStoreError>
+  intent "Read an integer column."
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.IntVal(val)) => Ok(val + 0),
+    _ => Err(OrchestraStoreError.Corrupt),
+  };
+}
+
+fn str_at(row: &List<Value>, index: Int) -> Result<String, OrchestraStoreError>
+  intent "Read a string column."
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.StrVal(val)) => Ok(val.clone()),
+    _ => Err(OrchestraStoreError.Corrupt),
+  };
+}
+
+fn bytes_at(row: &List<Value>, index: Int) -> Result<Bytes, OrchestraStoreError>
+  intent "Read a bytes column."
+  requires none
+  ensures none
+  effects none
+{
+  return match row.get(index) {
+    Some(Value.BytesVal(val)) => Ok(val.clone()),
+    _ => Err(OrchestraStoreError.Corrupt),
+  };
+}
+
+fn expect_row(database: &Database, tx: &mut Tx, table: &String, key: &Value) -> Result<List<Value>, OrchestraStoreError>
+  intent "Read a required row or return NotFound / Corrupt."
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_get(&database, &mut tx, &table, &key) {
+    Ok(Some(row)) => Ok(row),
+    Ok(None) => Err(OrchestraStoreError.NotFound),
+    Err(e) => Err(map_db_error(&e)),
+  };
+}
+
+fn get_row(database: &Database, tx: &mut Tx, table: &String, key: &Value) -> Result<Option<List<Value>>, OrchestraStoreError>
+  intent "Read an optional row."
+  requires none
+  ensures none
+  effects fs
+{
+  return match rel_get(&database, &mut tx, &table, &key) {
+    Ok(val) => Ok(val),
+    Err(e) => Err(map_db_error(&e)),
+  };
+}
+
+fn expect_chunk(database: &Database, tx: &mut Tx, table: &String, key: &Value, expected_len: Int) -> Result<Bytes, OrchestraStoreError>
+  intent "Read a chunk row and verify its length."
+  requires none
+  ensures none
+  effects fs
+{
+  let row = expect_row(&database, &mut tx, &table, &key)?;
+  let chunk = bytes_at(&row, 1)?;
+  if chunk.byte_len() != expected_len {
+    return Err(OrchestraStoreError.Corrupt);
+  }
+  return Ok(chunk);
+}
+
+fn upsert_row(database: &Database, tx: &mut Tx, table: &String, pk: &Value, row: &List<Value>) -> Result<Bool, OrchestraStoreError>
+  intent "Insert or replace a row by primary key."
+  requires none
+  ensures none
+  effects fs
+{
+  let existing = rel_get(&database, &mut tx, &table, &pk).map_err(|e| map_db_error(&e))?;
+  if existing.is_some() {
+    let _ = rel_replace(&database, &mut tx, &table, &row).map_err(|e| map_db_error(&e))?;
+  } else {
+    let _ = rel_insert(&database, &mut tx, &table, &row).map_err(|e| map_db_error(&e))?;
+  }
+  return Ok(true);
+}
+
+fn commit_tx(database: &mut Database, tx: &mut Tx) -> Result<Bool, OrchestraStoreError>
+  intent "Commit transaction or rollback on failure."
+  requires none
+  ensures none
+  effects fs
+{
+  match tx_commit(&mut tx, &mut database) {
+    Ok(_) => {
+      return Ok(true);
+    }
+    Err(error) => {
+      if !database.is_poisoned {
+        let _ = tx_rollback(&mut tx, &mut database);
+      }
+      return Err(map_db_error(&error));
+    }
+  }
+}
+
+fn finish_tx(store: &mut OrchestraStore, tx: &mut Tx) -> Result<Bool, OrchestraStoreError>
+  intent "Commit transaction and update store stopped status on CommitUnknown."
+  requires none
+  ensures none
+  effects fs
+{
+  match commit_tx(&mut store.database, &mut tx) {
+    Ok(_) => {
+      return Ok(true);
+    }
+    Err(e) => {
+      match e {
+        OrchestraStoreError.CommitUnknown => {
+          store.stopped = true;
+        }
+        _ => {}
+      }
+      return Err(e);
+    }
+  }
+}
+
+fn decode_run_state(val: Int) -> RunState
+  intent "Convert integer to RunState."
+  requires none
+  ensures none
+  effects none
+{
+  if val == 0 {
+    return RunState.Pending;
+  }
+  if val == 1 {
+    return RunState.Running;
+  }
+  if val == 2 {
+    return RunState.Succeeded;
+  }
+  if val == 3 {
+    return RunState.Failed;
+  }
+  if val == 4 {
+    return RunState.Paused;
+  }
+  if val == 5 {
+    return RunState.Cancelled;
+  }
+  return RunState.Failed;
+}
+
+fn encode_run_state(st: &RunState) -> Int
+  intent "Convert RunState to integer."
+  requires none
+  ensures none
+  effects none
+{
+  return match st {
+    RunState.Pending => 0,
+    RunState.Running => 1,
+    RunState.Succeeded => 2,
+    RunState.Failed => 3,
+    RunState.Paused => 4,
+    RunState.Cancelled => 5,
+  };
+}
+
+fn encode_step_state(st: &StepState) -> (Int, Int)
+  intent "Convert StepState to (status_code, reason_code)."
+  requires none
+  ensures none
+  effects none
+{
+  return match st {
+    StepState.Pending => (0, 0),
+    StepState.Running => (1, 0),
+    StepState.RetryWait => (2, 0),
+    StepState.Succeeded => (3, 0),
+    StepState.Failed(Failure.Permanent) => (4, 1),
+    StepState.Failed(Failure.Transient) => (4, 2),
+    StepState.Failed(Failure.Timeout) => (4, 3),
+    StepState.Failed(Failure.InvalidOutput) => (4, 4),
+    StepState.Failed(Failure.OutputLimit) => (4, 5),
+    StepState.Skipped => (5, 0),
+  };
+}
+
+fn decode_step_state(st_val: Int, reason_val: Int) -> StepState
+  intent "Convert integer codes back to StepState."
+  requires none
+  ensures none
+  effects none
+{
+  if st_val == 0 {
+    return StepState.Pending;
+  }
+  if st_val == 1 {
+    return StepState.Running;
+  }
+  if st_val == 2 {
+    return StepState.RetryWait;
+  }
+  if st_val == 3 {
+    return StepState.Succeeded;
+  }
+  if st_val == 4 {
+    if reason_val == 1 {
+      return StepState.Failed(Failure.Permanent);
+    }
+    if reason_val == 2 {
+      return StepState.Failed(Failure.Transient);
+    }
+    if reason_val == 3 {
+      return StepState.Failed(Failure.Timeout);
+    }
+    if reason_val == 4 {
+      return StepState.Failed(Failure.InvalidOutput);
+    }
+    if reason_val == 5 {
+      return StepState.Failed(Failure.OutputLimit);
+    }
+    return StepState.Failed(Failure.Permanent);
+  }
+  if st_val == 5 {
+    return StepState.Skipped;
+  }
+  return StepState.Pending;
+}
+
+fn wf_chunk_key(workflow_id: &String, part: Int) -> Value
+  intent "Format composite key for workflow definition chunks."
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = Bytes.new();
+  key.extend(&workflow_id.as_bytes());
+  key.push(58);
+  key.push_u32_be(part);
+  return Value.BytesVal(key);
+}
+
+fn step_row_key(run_id: &String, step_index: Int) -> Value
+  intent "Format composite key for step progress row."
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = Bytes.new();
+  key.extend(&run_id.as_bytes());
+  key.push(58);
+  key.push_u32_be(step_index);
+  return Value.BytesVal(key);
+}
+
+fn output_chunk_key(run_id: &String, step_index: Int, part: Int) -> Value
+  intent "Format composite key for step output chunks."
+  requires none
+  ensures none
+  effects none
+{
+  let mut key = Bytes.new();
+  key.extend(&run_id.as_bytes());
+  key.push(58);
+  key.push_u32_be(step_index);
+  key.push(58);
+  key.push_u32_be(part);
+  return Value.BytesVal(key);
+}
+
+fn chunk_size() -> Int
+  intent "Chunk size in bytes for payloads to fit within row limits."
+  requires none
+  ensures none
+  effects none
+{
+  return 3000;
+}
+
+fn init_schema(database: &Database, tx: &mut Tx) -> Result<Bool, OrchestraStoreError>
+  intent "Create orchestra tables and indices if they do not exist."
+  requires none
+  ensures none
+  effects fs
+{
+  if !rel_table_exists(&database, &mut tx, &"orch_workflows").map_err(|e| map_db_error(&e))? {
+    let mut wf_cols = List.new();
+    wf_cols.push(column("id", tag_str()));
+    wf_cols.push(column("step_count", tag_int()));
+    wf_cols.push(column("payload_size", tag_int()));
+    wf_cols.push(column("created_at", tag_int()));
+    let _ = rel_create_table(&database, &mut tx, &"orch_workflows", &wf_cols, &"id").map_err(|e| map_db_error(&e))?;
+  }
+
+  if !rel_table_exists(&database, &mut tx, &"orch_wf_chunks").map_err(|e| map_db_error(&e))? {
+    let mut chunk_cols = List.new();
+    chunk_cols.push(column("key", tag_bytes()));
+    chunk_cols.push(column("chunk", tag_bytes()));
+    let _ = rel_create_table(&database, &mut tx, &"orch_wf_chunks", &chunk_cols, &"key").map_err(|e| map_db_error(&e))?;
+  }
+
+  if !rel_table_exists(&database, &mut tx, &"orch_runs").map_err(|e| map_db_error(&e))? {
+    let mut run_cols = List.new();
+    run_cols.push(column("run_id", tag_str()));
+    run_cols.push(column("workflow_id", tag_str()));
+    run_cols.push(column("status", tag_int()));
+    run_cols.push(column("cursor", tag_int()));
+    run_cols.push(column("attempt", tag_int()));
+    run_cols.push(column("since_ms", tag_int()));
+    run_cols.push(column("delay_ms", tag_int()));
+    run_cols.push(column("last_ms", tag_int()));
+    run_cols.push(column("output_bytes", tag_int()));
+    run_cols.push(column("created_at", tag_int()));
+    run_cols.push(column("updated_at", tag_int()));
+    let _ = rel_create_table(&database, &mut tx, &"orch_runs", &run_cols, &"run_id").map_err(|e| map_db_error(&e))?;
+  }
+
+  if !rel_index_exists(&database, &mut tx, &"orch_runs_status").map_err(|e| map_db_error(&e))? {
+    let _ = rel_create_index(&database, &mut tx, &"orch_runs_status", &"orch_runs", &"status", false).map_err(|e| map_db_error(&e))?;
+  }
+
+  if !rel_table_exists(&database, &mut tx, &"orch_run_steps").map_err(|e| map_db_error(&e))? {
+    let mut step_cols = List.new();
+    step_cols.push(column("key", tag_bytes()));
+    step_cols.push(column("run_id", tag_str()));
+    step_cols.push(column("step_index", tag_int()));
+    step_cols.push(column("step_id", tag_str()));
+    step_cols.push(column("status", tag_int()));
+    step_cols.push(column("failure_reason", tag_int()));
+    step_cols.push(column("output_size", tag_int()));
+    step_cols.push(column("attempt", tag_int()));
+    step_cols.push(column("updated_at", tag_int()));
+    let _ = rel_create_table(&database, &mut tx, &"orch_run_steps", &step_cols, &"key").map_err(|e| map_db_error(&e))?;
+  }
+
+  if !rel_table_exists(&database, &mut tx, &"orch_step_outputs").map_err(|e| map_db_error(&e))? {
+    let mut out_cols = List.new();
+    out_cols.push(column("key", tag_bytes()));
+    out_cols.push(column("chunk", tag_bytes()));
+    let _ = rel_create_table(&database, &mut tx, &"orch_step_outputs", &out_cols, &"key").map_err(|e| map_db_error(&e))?;
+  }
+
+  return Ok(true);
+}
+
+pub fn open_orchestra_store(dir: String, db_id: Bytes) -> Result<OrchestraStore, OrchestraStoreError>
+  intent "Open or create an exclusive sigil-db storage for orchestra workflows and runs."
+  requires db_id.byte_len() == 16
+  ensures none
+  effects fs
+{
+  let mut database = open_database(dir, db_id).map_err(|e| map_db_error(&e))?;
+  let mut tx = begin_tx(&mut database).map_err(|e| map_db_error(&e))?;
+  match init_schema(&database, &mut tx) {
+    Ok(_) => {
+      commit_tx(&mut database, &mut tx)?;
+      return Ok(OrchestraStore { database: database, stopped: false });
+    }
+    Err(error) => {
+      let _ = tx_rollback(&mut tx, &mut database);
+      let _ = close_database(database);
+      return Err(error);
+    }
+  }
+}
+
+pub fn close_orchestra_store(store: OrchestraStore) -> Result<Bool, OrchestraStoreError>
+  intent "Close the database and release lock."
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = close_database(store.database).map_err(|e| map_db_error(&e))?;
+  return Ok(true);
+}
+
+pub fn set_io(store: &mut OrchestraStore, io: IoState) -> Bool
+  intent "Install an I/O hook for crash tests."
+  requires none
+  ensures none
+  effects none
+{
+  store.database.io = io;
+  return true;
+}
+
+pub fn io_state(store: &OrchestraStore) -> Option<IoState>
+  intent "Read current I/O hook state."
+  requires none
+  ensures none
+  effects none
+{
+  return Some(store.database.io.clone());
+}
+
+pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &Bytes, now: Int) -> Result<Bool, OrchestraStoreError>
+  intent "Persist a workflow definition and its raw JSON payload in a single transaction."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let size = payload.byte_len();
+  if size > 524288 {
+    return Err(OrchestraStoreError.Definition(DefinitionError.TooLarge));
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let id = workflow.workflow_id();
+
+  let mut wf_row = List.new();
+  wf_row.push(Value.StrVal(id.clone()));
+  wf_row.push(Value.IntVal(workflow.step_count()));
+  wf_row.push(Value.IntVal(size));
+  wf_row.push(Value.IntVal(now));
+
+  let _ = upsert_row(&store.database, &mut tx, &"orch_workflows", &Value.StrVal(id.clone()), &wf_row)?;
+
+  let mut offset = 0;
+  let mut part = 0;
+  let chunk_limit = chunk_size();
+  while offset < size {
+    let mut end = offset + chunk_limit;
+    if end > size {
+      end = size;
+    }
+    let chunk = payload.slice(offset, end).map_err(|e| OrchestraStoreError.Corrupt)?;
+    let c_key = wf_chunk_key(&id, part);
+    let mut c_row = List.new();
+    c_row.push(c_key.clone());
+    c_row.push(Value.BytesVal(chunk));
+    let _ = upsert_row(&store.database, &mut tx, &"orch_wf_chunks", &c_key, &c_row)?;
+    offset = end;
+    part = part + 1;
+  }
+
+  finish_tx(&mut store, &mut tx)?;
+  return Ok(true);
+}
+
+fn load_workflow_in_tx(database: &Database, tx: &mut Tx, workflow_id: &String) -> Result<Workflow, OrchestraStoreError>
+  intent "Reconstruct Workflow from database inside an active transaction."
+  requires none
+  ensures none
+  effects fs
+{
+  let row = expect_row(&database, &mut tx, &"orch_workflows", &Value.StrVal(workflow_id.clone()))?;
+  let size = int_at(&row, 2)?;
+  let mut payload = Bytes.with_capacity(size);
+  let mut offset = 0;
+  let mut part = 0;
+  let chunk_limit = chunk_size();
+  while offset < size {
+    let mut end = offset + chunk_limit;
+    if end > size {
+      end = size;
+    }
+    let expected_len = end - offset;
+    let chunk = expect_chunk(&database, &mut tx, &"orch_wf_chunks", &wf_chunk_key(&workflow_id, part), expected_len)?;
+    payload.extend(&chunk);
+    offset = end;
+    part = part + 1;
+  }
+  return parse_workflow(&payload).map_err(|e| OrchestraStoreError.Definition(e));
+}
+
+pub fn load_workflow(store: &mut OrchestraStore, workflow_id: &String) -> Result<Workflow, OrchestraStoreError>
+  intent "Load and parse a persisted workflow definition by ID."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let wf = load_workflow_in_tx(&store.database, &mut tx, &workflow_id);
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  return wf;
+}
+
+pub fn workflow_exists(store: &mut OrchestraStore, workflow_id: &String) -> Result<Bool, OrchestraStoreError>
+  intent "Check whether a workflow definition exists in storage."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let opt = get_row(&store.database, &mut tx, &"orch_workflows", &Value.StrVal(workflow_id.clone()))?;
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  return Ok(opt.is_some());
+}
+
+pub fn create_run(store: &mut OrchestraStore, run_id: &String, workflow: &Workflow, now_ms: Int) -> Result<Run, OrchestraStoreError>
+  intent "Initialize and persist a new run for a workflow atomically."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let opt = get_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+  if opt.is_some() {
+    let _ = tx_rollback(&mut tx, &mut store.database);
+    return Err(OrchestraStoreError.DuplicateRunId);
+  }
+
+  let mut run_row = List.new();
+  run_row.push(Value.StrVal(run_id.clone()));
+  run_row.push(Value.StrVal(workflow.workflow_id()));
+  run_row.push(Value.IntVal(0));
+  run_row.push(Value.IntVal(0));
+  run_row.push(Value.IntVal(0));
+  run_row.push(Value.IntVal(0));
+  run_row.push(Value.IntVal(0));
+  run_row.push(Value.IntVal(now_ms));
+  run_row.push(Value.IntVal(0));
+  run_row.push(Value.IntVal(now_ms));
+  run_row.push(Value.IntVal(now_ms));
+
+  let _ = rel_insert(&store.database, &mut tx, &"orch_runs", &run_row).map_err(|e| map_db_error(&e))?;
+
+  let count = workflow.step_count();
+  let mut i = 0;
+  while i < count {
+    let step = workflow.get_step(i).ok_or(OrchestraStoreError.Corrupt)?;
+    let step_id = step.step_id();
+    let mut step_row = List.new();
+    step_row.push(step_row_key(&run_id, i));
+    step_row.push(Value.StrVal(run_id.clone()));
+    step_row.push(Value.IntVal(i));
+    step_row.push(Value.StrVal(step_id));
+    step_row.push(Value.IntVal(0));
+    step_row.push(Value.IntVal(0));
+    step_row.push(Value.IntVal(0));
+    step_row.push(Value.IntVal(0));
+    step_row.push(Value.IntVal(now_ms));
+    let _ = rel_insert(&store.database, &mut tx, &"orch_run_steps", &step_row).map_err(|e| map_db_error(&e))?;
+    i = i + 1;
+  }
+
+  finish_tx(&mut store, &mut tx)?;
+  return Ok(Run.new_with_id(run_id.clone(), &workflow));
+}
+
+pub fn poll_run(store: &mut OrchestraStore, run: &mut Run, now_ms: Int) -> Result<Option<Dispatch>, OrchestraStoreError>
+  intent "Advance run timers, transition step state, and record changes atomically."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let prev_step_state = run.step_state(run.cursor_index());
+  let dispatch = run.poll(now_ms).map_err(|e| OrchestraStoreError.Run(e))?;
+  match dispatch {
+    Some(d) => {
+      let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+      let run_id = run.run_id();
+      let index = d.index();
+      let step_id = d.definition().step_id();
+
+      let mut step_row = List.new();
+      step_row.push(step_row_key(&run_id, index));
+      step_row.push(Value.StrVal(run_id.clone()));
+      step_row.push(Value.IntVal(index));
+      step_row.push(Value.StrVal(step_id));
+      step_row.push(Value.IntVal(1));
+      step_row.push(Value.IntVal(0));
+      step_row.push(Value.IntVal(0));
+      step_row.push(Value.IntVal(d.attempt_number()));
+      step_row.push(Value.IntVal(now_ms));
+      let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &step_row).map_err(|e| map_db_error(&e))?;
+
+      let old_row = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+      let wf_name = str_at(&old_row, 1)?;
+      let created = int_at(&old_row, 9)?;
+
+      let mut run_row = List.new();
+      run_row.push(Value.StrVal(run_id.clone()));
+      run_row.push(Value.StrVal(wf_name));
+      run_row.push(Value.IntVal(1));
+      run_row.push(Value.IntVal(run.cursor_index()));
+      run_row.push(Value.IntVal(run.attempt_count()));
+      run_row.push(Value.IntVal(run.elapsed_since_ms()));
+      run_row.push(Value.IntVal(run.retry_delay_ms()));
+      run_row.push(Value.IntVal(run.last_seen_ms()));
+      run_row.push(Value.IntVal(run.total_output_bytes()));
+      run_row.push(Value.IntVal(created));
+      run_row.push(Value.IntVal(now_ms));
+
+      let _ = rel_replace(&store.database, &mut tx, &"orch_runs", &run_row).map_err(|e| map_db_error(&e))?;
+
+      finish_tx(&mut store, &mut tx)?;
+      return Ok(Some(d));
+    }
+    None => {
+      let cur_step_state = run.step_state(run.cursor_index());
+      let state_changed = match prev_step_state {
+        Some(StepState.Running) => match cur_step_state {
+          Some(StepState.Running) => false,
+          _ => true,
+        },
+        _ => false,
+      };
+      if state_changed {
+        let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+        let run_id = run.run_id();
+        let index = run.cursor_index();
+        let (st_code, reason_code) = match cur_step_state {
+          Some(st) => encode_step_state(&st),
+          None => (0, 0),
+        };
+
+        let old_step = expect_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, index))?;
+        let s_id = str_at(&old_step, 3)?;
+
+        let mut step_row = List.new();
+        step_row.push(step_row_key(&run_id, index));
+        step_row.push(Value.StrVal(run_id.clone()));
+        step_row.push(Value.IntVal(index));
+        step_row.push(Value.StrVal(s_id));
+        step_row.push(Value.IntVal(st_code));
+        step_row.push(Value.IntVal(reason_code));
+        step_row.push(Value.IntVal(0));
+        step_row.push(Value.IntVal(run.attempt_count()));
+        step_row.push(Value.IntVal(now_ms));
+
+        let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &step_row).map_err(|e| map_db_error(&e))?;
+
+        if run.status() == RunState.Failed {
+          let mut k = index + 1;
+          while k < run.step_count() {
+            let old_k = expect_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, k))?;
+            let k_id = str_at(&old_k, 3)?;
+            let mut k_row = List.new();
+            k_row.push(step_row_key(&run_id, k));
+            k_row.push(Value.StrVal(run_id.clone()));
+            k_row.push(Value.IntVal(k));
+            k_row.push(Value.StrVal(k_id));
+            k_row.push(Value.IntVal(5));
+            k_row.push(Value.IntVal(0));
+            k_row.push(Value.IntVal(0));
+            k_row.push(Value.IntVal(0));
+            k_row.push(Value.IntVal(now_ms));
+            let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &k_row).map_err(|e| map_db_error(&e))?;
+            k = k + 1;
+          }
+        }
+
+        let old_run = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+        let wf_name = str_at(&old_run, 1)?;
+        let created = int_at(&old_run, 9)?;
+
+        let mut run_row = List.new();
+        run_row.push(Value.StrVal(run_id.clone()));
+        run_row.push(Value.StrVal(wf_name));
+        run_row.push(Value.IntVal(encode_run_state(&run.status())));
+        run_row.push(Value.IntVal(run.cursor_index()));
+        run_row.push(Value.IntVal(run.attempt_count()));
+        run_row.push(Value.IntVal(run.elapsed_since_ms()));
+        run_row.push(Value.IntVal(run.retry_delay_ms()));
+        run_row.push(Value.IntVal(run.last_seen_ms()));
+        run_row.push(Value.IntVal(run.total_output_bytes()));
+        run_row.push(Value.IntVal(created));
+        run_row.push(Value.IntVal(now_ms));
+        let _ = rel_replace(&store.database, &mut tx, &"orch_runs", &run_row).map_err(|e| map_db_error(&e))?;
+
+        finish_tx(&mut store, &mut tx)?;
+      }
+      return Ok(None);
+    }
+  }
+}
+
+pub fn complete_step(store: &mut OrchestraStore, run: &mut Run, index: Int, attempt: Int, outcome: Outcome, now_ms: Int) -> Result<Bool, OrchestraStoreError>
+  intent "Complete a step execution, snapshot output, and advance run state atomically."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let run_id = run.run_id();
+
+  let mut output_payload = Bytes.new();
+  let mut is_success = false;
+  match outcome.clone() {
+    Outcome.Success(b) => {
+      output_payload = b;
+      is_success = true;
+    }
+    _ => {}
+  }
+
+  let completed = run.complete(index, attempt, outcome, now_ms).map_err(|e| OrchestraStoreError.Run(e))?;
+  if !completed {
+    finish_tx(&mut store, &mut tx)?;
+    return Ok(false);
+  }
+
+  if is_success {
+    let size = output_payload.byte_len();
+    let mut offset = 0;
+    let mut part = 0;
+    let chunk_limit = chunk_size();
+    while offset < size {
+      let mut end = offset + chunk_limit;
+      if end > size {
+        end = size;
+      }
+      let chunk = output_payload.slice(offset, end).map_err(|e| OrchestraStoreError.Corrupt)?;
+      let c_key = output_chunk_key(&run_id, index, part);
+      let mut c_row = List.new();
+      c_row.push(c_key.clone());
+      c_row.push(Value.BytesVal(chunk));
+      let _ = upsert_row(&store.database, &mut tx, &"orch_step_outputs", &c_key, &c_row)?;
+      offset = end;
+      part = part + 1;
+    }
+  }
+
+  let step_st = run.step_state(index).unwrap_or(StepState.Pending);
+  let (st_code, reason_code) = encode_step_state(&step_st);
+  let old_step = expect_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, index))?;
+  let s_id = str_at(&old_step, 3)?;
+
+  let mut step_row = List.new();
+  step_row.push(step_row_key(&run_id, index));
+  step_row.push(Value.StrVal(run_id.clone()));
+  step_row.push(Value.IntVal(index));
+  step_row.push(Value.StrVal(s_id));
+  step_row.push(Value.IntVal(st_code));
+  step_row.push(Value.IntVal(reason_code));
+  step_row.push(Value.IntVal(output_payload.byte_len()));
+  step_row.push(Value.IntVal(attempt));
+  step_row.push(Value.IntVal(now_ms));
+  let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &step_row).map_err(|e| map_db_error(&e))?;
+
+  if run.status() == RunState.Failed {
+    let mut k = index + 1;
+    while k < run.step_count() {
+      let old_k = expect_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, k))?;
+      let k_id = str_at(&old_k, 3)?;
+      let mut k_row = List.new();
+      k_row.push(step_row_key(&run_id, k));
+      k_row.push(Value.StrVal(run_id.clone()));
+      k_row.push(Value.IntVal(k));
+      k_row.push(Value.StrVal(k_id));
+      k_row.push(Value.IntVal(5));
+      k_row.push(Value.IntVal(0));
+      k_row.push(Value.IntVal(0));
+      k_row.push(Value.IntVal(0));
+      k_row.push(Value.IntVal(now_ms));
+      let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &k_row).map_err(|e| map_db_error(&e))?;
+      k = k + 1;
+    }
+  }
+
+  let old_run = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+  let wf_name = str_at(&old_run, 1)?;
+  let created = int_at(&old_run, 9)?;
+
+  let mut run_row = List.new();
+  run_row.push(Value.StrVal(run_id.clone()));
+  run_row.push(Value.StrVal(wf_name));
+  run_row.push(Value.IntVal(encode_run_state(&run.status())));
+  run_row.push(Value.IntVal(run.cursor_index()));
+  run_row.push(Value.IntVal(run.attempt_count()));
+  run_row.push(Value.IntVal(run.elapsed_since_ms()));
+  run_row.push(Value.IntVal(run.retry_delay_ms()));
+  run_row.push(Value.IntVal(run.last_seen_ms()));
+  run_row.push(Value.IntVal(run.total_output_bytes()));
+  run_row.push(Value.IntVal(created));
+  run_row.push(Value.IntVal(now_ms));
+  let _ = rel_replace(&store.database, &mut tx, &"orch_runs", &run_row).map_err(|e| map_db_error(&e))?;
+
+  finish_tx(&mut store, &mut tx)?;
+  return Ok(true);
+}
+
+pub fn cancel_run(store: &mut OrchestraStore, run: &mut Run, now_ms: Int) -> Result<Bool, OrchestraStoreError>
+  intent "Cancel a run and persist the cancellation state."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  if !run.cancel(now_ms) {
+    return Ok(false);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let run_id = run.run_id();
+
+  let mut k = run.cursor_index();
+  while k < run.step_count() {
+    let old_k = expect_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, k))?;
+    let k_id = str_at(&old_k, 3)?;
+    let mut k_row = List.new();
+    k_row.push(step_row_key(&run_id, k));
+    k_row.push(Value.StrVal(run_id.clone()));
+    k_row.push(Value.IntVal(k));
+    k_row.push(Value.StrVal(k_id));
+    k_row.push(Value.IntVal(5));
+    k_row.push(Value.IntVal(0));
+    k_row.push(Value.IntVal(0));
+    k_row.push(Value.IntVal(0));
+    k_row.push(Value.IntVal(now_ms));
+    let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &k_row).map_err(|e| map_db_error(&e))?;
+    k = k + 1;
+  }
+
+  let old_run = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+  let wf_name = str_at(&old_run, 1)?;
+  let created = int_at(&old_run, 9)?;
+
+  let mut run_row = List.new();
+  run_row.push(Value.StrVal(run_id.clone()));
+  run_row.push(Value.StrVal(wf_name));
+  run_row.push(Value.IntVal(5));
+  run_row.push(Value.IntVal(run.cursor_index()));
+  run_row.push(Value.IntVal(run.attempt_count()));
+  run_row.push(Value.IntVal(run.elapsed_since_ms()));
+  run_row.push(Value.IntVal(run.retry_delay_ms()));
+  run_row.push(Value.IntVal(run.last_seen_ms()));
+  run_row.push(Value.IntVal(run.total_output_bytes()));
+  run_row.push(Value.IntVal(created));
+  run_row.push(Value.IntVal(now_ms));
+  let _ = rel_replace(&store.database, &mut tx, &"orch_runs", &run_row).map_err(|e| map_db_error(&e))?;
+
+  finish_tx(&mut store, &mut tx)?;
+  return Ok(true);
+}
+
+pub fn find_running_runs(store: &mut OrchestraStore) -> Result<List<String>, OrchestraStoreError>
+  intent "Scan the database for all runs currently in Running state."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let rows = rel_scan(&store.database, &mut tx, &"orch_runs", &None, &None, &ScanOrder.Asc, -1).map_err(|e| map_db_error(&e))?;
+  let _ = tx_rollback(&mut tx, &mut store.database);
+
+  let mut running_ids = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    match rows.get(i) {
+      Some(r) => {
+        let st = int_at(&r, 2)?;
+        if st == 1 {
+          running_ids.push(str_at(&r, 0)?);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(running_ids);
+}
+
+pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> Result<Run, OrchestraStoreError>
+  intent "Recover a running run after daemon crash, preserving succeeded step outputs and resuming from incomplete steps."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let run_row = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+  let wf_name = str_at(&run_row, 1)?;
+  let workflow = load_workflow_in_tx(&store.database, &mut tx, &wf_name)?;
+
+  let count = workflow.step_count();
+  let mut states = List.new();
+  let mut outputs = List.new();
+  let mut recovered_output_bytes = 0;
+  let mut resume_cursor = 0;
+  let mut found_incomplete = false;
+
+  let mut i = 0;
+  while i < count {
+    let s_row = expect_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, i))?;
+    let st_code = int_at(&s_row, 4)?;
+    let reason_code = int_at(&s_row, 5)?;
+    let out_size = int_at(&s_row, 6)?;
+
+    if st_code == 3 {
+      let mut out_bytes = Bytes.with_capacity(out_size);
+      let mut offset = 0;
+      let mut part = 0;
+      let chunk_limit = chunk_size();
+      while offset < out_size {
+        let mut end = offset + chunk_limit;
+        if end > out_size {
+          end = out_size;
+        }
+        let expected_len = end - offset;
+        let chunk = expect_chunk(&store.database, &mut tx, &"orch_step_outputs", &output_chunk_key(&run_id, i, part), expected_len)?;
+        out_bytes.extend(&chunk);
+        offset = end;
+        part = part + 1;
+      }
+      outputs.push(out_bytes);
+      recovered_output_bytes = recovered_output_bytes + out_size;
+      states.push(StepProgress.new(StepState.Succeeded));
+      if !found_incomplete {
+        resume_cursor = i + 1;
+      }
+    } else if st_code == 1 {
+      states.push(StepProgress.new(StepState.Pending));
+      let step_id = str_at(&s_row, 3)?;
+      let mut update_row = List.new();
+      update_row.push(step_row_key(&run_id, i));
+      update_row.push(Value.StrVal(run_id.clone()));
+      update_row.push(Value.IntVal(i));
+      update_row.push(Value.StrVal(step_id));
+      update_row.push(Value.IntVal(0));
+      update_row.push(Value.IntVal(0));
+      update_row.push(Value.IntVal(0));
+      update_row.push(Value.IntVal(0));
+      update_row.push(Value.IntVal(now_ms));
+      let _ = rel_replace(&store.database, &mut tx, &"orch_run_steps", &update_row).map_err(|e| map_db_error(&e))?;
+      if !found_incomplete {
+        resume_cursor = i;
+        found_incomplete = true;
+      }
+    } else {
+      let decoded = decode_step_state(st_code, reason_code);
+      states.push(StepProgress.new(decoded));
+      if !found_incomplete && st_code != 5 {
+        resume_cursor = i;
+        found_incomplete = true;
+      }
+    }
+    i = i + 1;
+  }
+
+  let mut final_status = RunState.Running;
+  if resume_cursor == count {
+    final_status = RunState.Succeeded;
+  }
+
+  let created = int_at(&run_row, 9)?;
+  let mut updated_run_row = List.new();
+  updated_run_row.push(Value.StrVal(run_id.clone()));
+  updated_run_row.push(Value.StrVal(wf_name));
+  updated_run_row.push(Value.IntVal(encode_run_state(&final_status)));
+  updated_run_row.push(Value.IntVal(resume_cursor));
+  updated_run_row.push(Value.IntVal(0));
+  updated_run_row.push(Value.IntVal(now_ms));
+  updated_run_row.push(Value.IntVal(0));
+  updated_run_row.push(Value.IntVal(now_ms));
+  updated_run_row.push(Value.IntVal(recovered_output_bytes));
+  updated_run_row.push(Value.IntVal(created));
+  updated_run_row.push(Value.IntVal(now_ms));
+  let _ = rel_replace(&store.database, &mut tx, &"orch_runs", &updated_run_row).map_err(|e| map_db_error(&e))?;
+
+  finish_tx(&mut store, &mut tx)?;
+
+  return Ok(Run.restore_run(run_id.clone(), &workflow, states, outputs, recovered_output_bytes, final_status, resume_cursor, 0, now_ms, 0, now_ms));
+}
+
+pub fn get_run_info(store: &mut OrchestraStore, run_id: &String) -> Result<RunInfo, OrchestraStoreError>
+  intent "Fetch current run metadata from storage."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let opt = get_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  match opt {
+    Some(row) => {
+      let wf_id = str_at(&row, 1)?;
+      let st_code = int_at(&row, 2)?;
+      let cursor = int_at(&row, 3)?;
+      let attempt = int_at(&row, 4)?;
+      let out_bytes = int_at(&row, 8)?;
+      let created = int_at(&row, 9)?;
+      let updated = int_at(&row, 10)?;
+      return Ok(RunInfo { id: run_id.clone(), workflow_id: wf_id, status: decode_run_state(st_code), cursor: cursor, attempt: attempt, output_bytes: out_bytes, created_at: created, updated_at: updated });
+    }
+    None => {
+      return Err(OrchestraStoreError.NotFound);
+    }
+  }
+}
+
+pub fn get_step_output(store: &mut OrchestraStore, run_id: &String, step_index: Int) -> Result<Option<Bytes>, OrchestraStoreError>
+  intent "Read the snapshot output bytes of a succeeded step."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let opt = get_row(&store.database, &mut tx, &"orch_run_steps", &step_row_key(&run_id, step_index))?;
+  match opt {
+    Some(s_row) => {
+      let st_code = int_at(&s_row, 4)?;
+      if st_code != 3 {
+        let _ = tx_rollback(&mut tx, &mut store.database);
+        return Ok(None);
+      }
+      let out_size = int_at(&s_row, 6)?;
+      let mut out_bytes = Bytes.with_capacity(out_size);
+      let mut offset = 0;
+      let mut part = 0;
+      let chunk_limit = chunk_size();
+      while offset < out_size {
+        let mut end = offset + chunk_limit;
+        if end > out_size {
+          end = out_size;
+        }
+        let expected_len = end - offset;
+        let chunk = expect_chunk(&store.database, &mut tx, &"orch_step_outputs", &output_chunk_key(&run_id, step_index, part), expected_len)?;
+        out_bytes.extend(&chunk);
+        offset = end;
+        part = part + 1;
+      }
+      let _ = tx_rollback(&mut tx, &mut store.database);
+      return Ok(Some(out_bytes));
+    }
+    None => {
+      let _ = tx_rollback(&mut tx, &mut store.database);
+      return Ok(None);
+    }
+  }
+}
