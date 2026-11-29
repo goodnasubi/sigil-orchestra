@@ -1,0 +1,689 @@
+module orchestra
+  targets server
+  trust none
+
+pub enum DefinitionError {
+  TooLarge,
+  InvalidJson,
+  InvalidSchema,
+  TooManySteps,
+  DuplicateStep,
+  UnknownDependency,
+  DuplicateDependency,
+  Cycle,
+}
+
+pub enum Target {
+  Summon(String),
+  Queue(String),
+  Http(String),
+  Process(String, String),
+}
+
+pub struct Step {
+  id: String,
+  dependencies: List<String>,
+  target: Target,
+  input_index: Option<Int>,
+  timeout_ms: Int,
+  max_retries: Int,
+  delay_ms: Int,
+  factor: Int,
+}
+
+pub struct Workflow {
+  id: String,
+  ordered_steps: List<Step>,
+  document: JsonValue,
+}
+
+fn object(value: Option<JsonNode>) -> Result<List<JsonField>, DefinitionError>
+  intent "Read an object."
+  requires none
+  ensures none
+  effects none
+{
+  return match value {
+    Some(JsonNode.Object(fields)) => Ok(fields),
+    _ => Err(DefinitionError.InvalidSchema),
+  };
+}
+
+fn field(nodes: &List<JsonNode>, fields: &List<JsonField>, name: &String) -> Option<JsonNode>
+  intent "Look up an already validated field."
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(entry) => {
+        if entry.name() == name {
+          return nodes.get(entry.index()).map(|node| node.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+fn names(fields: &List<JsonField>, allowed: &String) -> Result<Bool, DefinitionError>
+  intent "Reject unknown object members. JSON parsing rejects duplicate keys."
+  requires none
+  ensures none
+  effects none
+{
+  let permitted = allowed.lines();
+
+  let mut i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(entry) => {
+        let name = entry.name().clone();
+        if !has_id(&permitted, &name) {
+          return Err(DefinitionError.InvalidSchema);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(true);
+}
+
+fn text(value: Option<JsonNode>) -> Result<String, DefinitionError>
+  intent "Read a nonempty string."
+  requires none
+  ensures none
+  effects none
+{
+  match value {
+    Some(JsonNode.Str(s)) => {
+      if s.as_bytes().byte_len() > 0 {
+        return Ok(s);
+      }
+    }
+    _ => {}
+  }
+  return Err(DefinitionError.InvalidSchema);
+}
+
+fn identifier(value: Option<JsonNode>) -> Result<String, DefinitionError>
+  intent "Validate an ASCII identifier."
+  requires none
+  ensures none
+  effects none
+{
+  let id = text(value)?;
+  let bytes = id.as_bytes();
+  if bytes.byte_len() > 64 {
+    return Err(DefinitionError.InvalidSchema);
+  }
+  let mut i = 0;
+  while i < bytes.byte_len() {
+    let b = bytes.get(i).unwrap_or(0);
+    if !(b == 45 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+      return Err(DefinitionError.InvalidSchema);
+    }
+    i = i + 1;
+  }
+  return Ok(id);
+}
+
+fn number(value: Option<JsonNode>, fallback: Int, low: Int, high: Int) -> Result<Int, DefinitionError>
+  intent "Apply an integer default and enforce its range."
+  requires none
+  ensures none
+  effects none
+{
+  match value {
+    None => {
+      return Ok(fallback);
+    }
+    Some(JsonNode.Int(n)) => {
+      if n >= low && n <= high {
+        return Ok(n);
+      }
+    }
+    _ => {}
+  }
+  return Err(DefinitionError.InvalidSchema);
+}
+
+fn decode_target(nodes: &List<JsonNode>, value: Option<JsonNode>) -> Result<Target, DefinitionError>
+  intent "Decode the tagged target and its required fields."
+  requires none
+  ensures none
+  effects none
+{
+  let fields = object(value)?;
+  let kind = text(field(&nodes, &fields, &"type"))?;
+  if kind == "http" {
+    names(&fields, &"type\nurl")?;
+    let url = text(field(&nodes, &fields, &"url"))?;
+    return Ok(Target.Http(url));
+  }
+  if kind == "process" {
+    names(&fields, &"type\nname\noperation")?;
+    return Ok(Target.Process(text(field(&nodes, &fields, &"name"))?, text(field(&nodes, &fields, &"operation"))?));
+  }
+  names(&fields, &"type\nname")?;
+  let name = text(field(&nodes, &fields, &"name"))?;
+  if kind == "summon" {
+    return Ok(Target.Summon(name));
+  }
+  if kind == "queue" {
+    return Ok(Target.Queue(name));
+  }
+  return Err(DefinitionError.InvalidSchema);
+}
+
+fn decode_step(nodes: &List<JsonNode>, index: Int) -> Result<Step, DefinitionError>
+  intent "Validate a single step and apply its defaults."
+  requires none
+  ensures none
+  effects none
+{
+  let fields = object(nodes.get(index).map(|node| node.clone()))?;
+  names(&fields, &"step_id\ndepends_on\ntarget\ninput\ntimeout_seconds\nretry")?;
+  let id = identifier(field(&nodes, &fields, &"step_id"))?;
+  let target = decode_target(&nodes, field(&nodes, &fields, &"target"))?;
+  let timeout = number(field(&nodes, &fields, &"timeout_seconds"), 30, 1, 3600)?;
+  let retry = match field(&nodes, &fields, &"retry") {
+    None => List.new(),
+    Some(value) => object(Some(value))?,
+  };
+  names(&retry, &"max_retries\ninitial_delay_ms\nbackoff_factor")?;
+  let max_retries = number(field(&nodes, &retry, &"max_retries"), 3, 0, 5)?;
+  let delay = number(field(&nodes, &retry, &"initial_delay_ms"), 1000, 1, 3600000)?;
+  let factor = number(field(&nodes, &retry, &"backoff_factor"), 2, 1, 10)?;
+  let items = match field(&nodes, &fields, &"depends_on") {
+    None => Ok(List.new()),
+    Some(JsonNode.Array(items)) => Ok(items),
+    _ => Err(DefinitionError.InvalidSchema),
+  }?;
+  if items.len() > 64 {
+    return Err(DefinitionError.InvalidSchema);
+  }
+  let mut dependencies = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let item = items.get(i).map(|value| value + 0).unwrap_or(-1);
+    let dep = identifier(nodes.get(item).map(|node| node.clone()))?;
+    if has_id(&dependencies, &dep) {
+      return Err(DefinitionError.DuplicateDependency);
+    }
+    dependencies.push(dep);
+    i = i + 1;
+  }
+  let mut input_index = None;
+  i = 0;
+  while i < fields.len() {
+    match fields.get(i) {
+      Some(entry) => {
+        if entry.name() == "input" {
+          object(nodes.get(entry.index()).map(|node| node.clone()))?;
+          input_index = Some(entry.index());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return Ok(Step { id: id, dependencies: dependencies, target: target, input_index: input_index, timeout_ms: timeout * 1000, max_retries: max_retries, delay_ms: delay, factor: factor });
+}
+
+fn has_id(ids: &List<String>, id: &String) -> Bool
+  intent "Find a step ID in a bounded list."
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < ids.len() {
+    match ids.get(i) {
+      Some(candidate) => {
+        if candidate == id {
+          return true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ready(dependencies: &List<String>, visited: &List<String>) -> Bool
+  intent "Check whether all dependencies have been visited."
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < dependencies.len() {
+    match dependencies.get(i) {
+      Some(dep) => {
+        if !has_id(&visited, &dep) {
+          return false;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn resolve(steps: &List<Step>, ids: &List<String>) -> Result<List<Step>, DefinitionError>
+  intent "Emit ready steps in stable passes and detect cycles."
+  requires none
+  ensures none
+  effects none
+{
+  let mut ordered = List.new();
+  let mut visited = List.new();
+  let mut i = 0;
+  while i < steps.len() {
+    match steps.get(i) {
+      Some(step) => {
+        if !ready(&step.dependencies, &ids) {
+          return Err(DefinitionError.UnknownDependency);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  while ordered.len() < steps.len() {
+    let previous = ordered.len();
+    i = 0;
+    while i < steps.len() {
+      match steps.get(i) {
+        Some(step) => {
+          if !has_id(&visited, &step.id) && ready(&step.dependencies, &visited) {
+            visited.push(step.id.clone());
+            ordered.push(step.clone());
+          }
+        }
+        None => {}
+      }
+      i = i + 1;
+    }
+    if ordered.len() == previous {
+      return Err(DefinitionError.Cycle);
+    }
+  }
+  return Ok(ordered);
+}
+
+pub fn parse_workflow(payload: &Bytes) -> Result<Workflow, DefinitionError>
+  intent "Enforce the byte limit, JSON shape, and DAG integrity."
+  requires none
+  ensures none
+  effects none
+{
+  if payload.byte_len() > 524288 {
+    return Err(DefinitionError.TooLarge);
+  }
+  let document = json.parse(&payload).map_err(|ignored| DefinitionError.InvalidJson)?;
+  let nodes = document.nodes();
+  let root = object(nodes.get(document.root()).map(|node| node.clone()))?;
+  names(&root, &"workflow_id\nsteps")?;
+  let id = identifier(field(&nodes, &root, &"workflow_id"))?;
+  let items = match field(&nodes, &root, &"steps") {
+    Some(JsonNode.Array(items)) => Ok(items),
+    _ => Err(DefinitionError.InvalidSchema),
+  }?;
+  if items.len() > 64 {
+    return Err(DefinitionError.TooManySteps);
+  }
+  if items.len() == 0 {
+    return Err(DefinitionError.InvalidSchema);
+  }
+  let mut ids = List.new();
+  let mut steps = List.new();
+  let mut i = 0;
+  while i < items.len() {
+    let step = decode_step(&nodes, items.get(i).map(|value| value + 0).unwrap_or(-1))?;
+    if has_id(&ids, &step.id) {
+      return Err(DefinitionError.DuplicateStep);
+    }
+    ids.push(step.id.clone());
+    steps.push(step);
+    i = i + 1;
+  }
+  return Ok(Workflow { id: id, ordered_steps: resolve(&steps, &ids)?, document: document });
+}
+
+impl Workflow {
+  pub fn workflow_id(self: &Workflow) -> String
+    intent "Return the workflow ID."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.id.clone();
+  }
+
+  pub fn steps(self: &Workflow) -> List<Step>
+    intent "Return the validated steps in topological order."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.ordered_steps.clone();
+  }
+
+  pub fn input(self: &Workflow, index: Int) -> Option<(JsonValue, Int)>
+    intent "Return the input object reference for a topological step index."
+    requires none
+    ensures none
+    effects none
+  {
+    match self.ordered_steps.get(index) {
+      Some(step) => {
+        match step.input_index.clone() {
+          Some(node) => {
+            return Some((self.document.clone(), node + 0));
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+    return None;
+  }
+}
+
+impl Step {
+  pub fn step_id(self: &Step) -> String
+    intent "Return the step ID."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.id.clone();
+  }
+
+  pub fn execution_target(self: &Step) -> Target
+    intent "Return the declared execution target."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.target.clone();
+  }
+}
+
+pub enum Failure {
+  Permanent,
+  Transient,
+  Timeout,
+  InvalidOutput,
+  OutputLimit,
+}
+
+pub enum StepState {
+  Pending,
+  Running,
+  RetryWait,
+  Succeeded,
+  Failed(Failure),
+  Skipped,
+}
+
+pub enum RunState {
+  Pending,
+  Running,
+  Succeeded,
+  Failed,
+}
+
+pub enum RunError {
+  InvalidTime,
+  StaleAttempt,
+}
+
+pub enum Outcome {
+  Success(Bytes),
+  TransientFailure,
+  PermanentFailure,
+}
+
+pub struct Dispatch {
+  step_index: Int,
+  attempt: Int,
+  step: Step,
+}
+
+impl Dispatch {
+  pub fn index(self: &Dispatch) -> Int
+    intent "Return the topological step index."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.step_index;
+  }
+
+  pub fn attempt_number(self: &Dispatch) -> Int
+    intent "Return the one-based attempt number."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.attempt;
+  }
+
+  pub fn definition(self: &Dispatch) -> Step
+    intent "Return the step to pass to the executor."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.step.clone();
+  }
+}
+
+pub struct StepProgress {
+  status: StepState,
+}
+
+pub struct Run {
+  steps: List<Step>,
+  states: List<StepProgress>,
+  outputs: List<Bytes>,
+  output_bytes: Int,
+  state: RunState,
+  cursor: Int,
+  attempt: Int,
+  since_ms: Int,
+  delay_ms: Int,
+  last_ms: Int,
+}
+
+impl Run {
+  pub fn new(workflow: &Workflow) -> Run
+    intent "Initialize a run in validated topological order."
+    requires none
+    ensures none
+    effects none
+  {
+    let steps = workflow.steps();
+    let mut states = List.new();
+    let mut i = 0;
+    while i < steps.len() {
+      states.push(StepProgress { status: StepState.Pending });
+      i = i + 1;
+    }
+    return Run { steps: steps, states: states, outputs: List.new(), output_bytes: 0, state: RunState.Pending, cursor: 0, attempt: 0, since_ms: 0, delay_ms: 0, last_ms: 0 };
+  }
+
+  pub fn status(self: &Run) -> RunState
+    intent "Read the run state."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.state.clone();
+  }
+
+  pub fn step_state(self: &Run, index: Int) -> Option<StepState>
+    intent "Read a step state by topological index."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.states.get(index).map(|value| value.status.clone());
+  }
+
+  pub fn output(self: &Run, index: Int) -> Option<Bytes>
+    intent "Read the JSON bytes of a successful step."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.outputs.get(index).map(|output| output.clone());
+  }
+
+  fn set_step_state(self: &mut Run, index: Int, next_state: StepState)
+    intent "Replace the stored state of a known step."
+    requires none
+    ensures none
+    effects none
+  {
+    match self.states.get_mut(index) {
+      Some(slot) => {
+        slot.status = next_state;
+      }
+      None => {}
+    }
+  }
+
+  fn fail(self: &mut Run, step: &Step, reason: Failure, retryable: Bool, now_ms: Int)
+    intent "Schedule a retry or fail the run and skip every unstarted step."
+    requires none
+    ensures none
+    effects none
+  {
+    let index = self.cursor;
+    if retryable && self.attempt <= step.max_retries {
+      self.since_ms = now_ms;
+      if self.attempt == 1 {
+        self.delay_ms = step.delay_ms;
+      } else {
+        self.delay_ms = self.delay_ms * step.factor;
+      }
+      self.set_step_state(index, StepState.RetryWait);
+      return;
+    }
+    self.set_step_state(index, StepState.Failed(reason));
+    let mut i = self.cursor + 1;
+    while i < self.steps.len() {
+      self.set_step_state(i, StepState.Skipped);
+      i = i + 1;
+    }
+    self.state = RunState.Failed;
+  }
+
+  pub fn poll(self: &mut Run, now_ms: Int) -> Result<Option<Dispatch>, RunError>
+    intent "Advance timers and return a newly started attempt, if any."
+    requires none
+    ensures none
+    effects none
+  {
+    if now_ms < self.last_ms {
+      return Err(RunError.InvalidTime);
+    }
+    self.last_ms = now_ms;
+    let index = self.cursor;
+    let step = match self.steps.get(self.cursor) {
+      Some(value) => Some(value.clone()),
+      None => None,
+    };
+    match step {
+      Some(value) => {
+        match self.step_state(self.cursor) {
+          Some(StepState.Running) => {
+            if now_ms - self.since_ms >= value.timeout_ms {
+              self.fail(&value, Failure.Timeout, true, now_ms);
+            }
+            return Ok(None);
+          }
+          Some(StepState.RetryWait) => {
+            if now_ms - self.since_ms < self.delay_ms {
+              return Ok(None);
+            }
+          }
+          Some(StepState.Pending) => {}
+          _ => {
+            return Ok(None);
+          }
+        }
+        self.attempt = self.attempt + 1;
+        self.since_ms = now_ms;
+        self.state = RunState.Running;
+        self.set_step_state(index, StepState.Running);
+        return Ok(Some(Dispatch { step_index: self.cursor, attempt: self.attempt, step: value }));
+      }
+      None => {}
+    }
+    return Ok(None);
+  }
+
+  pub fn complete(self: &mut Run, index: Int, attempt: Int, outcome: Outcome, now_ms: Int) -> Result<Bool, RunError>
+    intent "Apply a completion, giving the timeout precedence at the deadline."
+    requires none
+    ensures none
+    effects none
+  {
+    if now_ms < self.last_ms {
+      return Err(RunError.InvalidTime);
+    }
+    if index != self.cursor || attempt != self.attempt {
+      return Err(RunError.StaleAttempt);
+    }
+    match self.step_state(index) {
+      Some(StepState.Running) => {}
+      _ => {
+        return Err(RunError.StaleAttempt);
+      }
+    }
+    let step = self.steps.get(index).map(|value| value.clone()).ok_or(RunError.StaleAttempt)?;
+    self.last_ms = now_ms;
+    if now_ms - self.since_ms >= step.timeout_ms {
+      self.fail(&step, Failure.Timeout, true, now_ms);
+      return Ok(false);
+    }
+    match outcome {
+      Outcome.TransientFailure => {
+        self.fail(&step, Failure.Transient, true, now_ms);
+      }
+      Outcome.PermanentFailure => {
+        self.fail(&step, Failure.Permanent, false, now_ms);
+      }
+      Outcome.Success(bytes) => {
+        let size = bytes.byte_len();
+        if size > 262144 || self.output_bytes + size > 1048576 {
+          self.fail(&step, Failure.OutputLimit, false, now_ms);
+        } else if json.parse(&bytes).is_err() {
+          self.fail(&step, Failure.InvalidOutput, false, now_ms);
+        } else {
+          self.outputs.push(bytes);
+          self.output_bytes = self.output_bytes + size;
+          self.set_step_state(index, StepState.Succeeded);
+          self.cursor = self.cursor + 1;
+          self.attempt = 0;
+          if self.cursor == self.steps.len() {
+            self.state = RunState.Succeeded;
+          }
+        }
+      }
+    }
+    return Ok(true);
+  }
+}
