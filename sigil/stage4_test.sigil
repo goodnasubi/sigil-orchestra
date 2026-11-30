@@ -4,21 +4,44 @@ module stage4_test
 
 use argus_observe.Level;
 use argus_observe.accept_line;
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.relation.rel_get;
+use db.relation.rel_replace;
+use db.types.Value;
 use orchestra.Outcome;
 use orchestra.Run;
 use orchestra.RunState;
 use orchestra.parse_workflow;
+use orchestra_auth.Role;
 use orchestra_auth.authenticate_bearer;
 use orchestra_auth.new_auth_config;
+use orchestra_auth.role_entry;
+use orchestra_persistence.cancel_run;
+use orchestra_persistence.close_orchestra_store;
+use orchestra_persistence.complete_step;
+use orchestra_persistence.create_run;
+use orchestra_persistence.get_run_info;
+use orchestra_persistence.open_orchestra_store;
+use orchestra_persistence.poll_run;
+use orchestra_persistence.save_workflow;
+use orchestra_portal.handle_orchestra_http;
+use orchestra_portal.new_orchestra_portal;
+use orchestra_process.new_process_manager;
 use orchestra_telemetry.Telemetry;
 use orchestra_telemetry.build_batch;
+use orchestra_telemetry.decimal_text;
 use orchestra_telemetry.dropped_total;
 use orchestra_telemetry.emit_log;
 use orchestra_telemetry.flush;
 use orchestra_telemetry.new_telemetry;
 use orchestra_telemetry.pending_dropped;
 use orchestra_telemetry.pending_lines;
+use orchestra_upstream.parse_request;
 use rune_auth.issue_access_token;
+use rune_auth.user_subject;
 use sigix.text.find_from;
 
 fn valid_recovery(batch: &Bytes) -> Bool
@@ -66,11 +89,130 @@ fn completes_before_deadline(elapsed_ms: Int) -> Option<Bool>
   return Some(run.status() == RunState.Succeeded);
 }
 
-pub fn main() -> Int
-  intent "Check Rune issuer interoperability, attempt timing and telemetry loss recovery."
+fn persist_paused_fixture(path: &String, db_id: &Bytes) -> Result<Bool, Int>
+  intent "Set the test run to Paused in the database."
   requires none
   ensures none
-  effects none
+  effects fs
+{
+  let mut database = open_database(path.clone(), db_id.clone()).map_err(|error| 20)?;
+  let mut tx = begin_tx(&mut database).map_err(|error| 21)?;
+  let stored = rel_get(&database, &mut tx, &"orch_runs", &Value.StrVal("run")).map_err(|error| 22)?.ok_or(23)?;
+  let mut row = List.new();
+  let mut i = 0;
+  while i < stored.len() {
+    if i == 2 {
+      row.push(Value.IntVal(4));
+    } else {
+      row.push(stored.get(i).map(|value| value.clone()).ok_or(24)?);
+    }
+    i = i + 1;
+  }
+  let _ = rel_replace(&database, &mut tx, &"orch_runs", &row).map_err(|error| 25)?;
+  let _ = tx_commit(&mut tx, &mut database).map_err(|error| 26)?;
+  let _ = close_database(database).map_err(|error| 27)?;
+  return Ok(true);
+}
+
+fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, expected_status: Int) -> Result<Bool, Int>
+  intent "Exercise authenticated workflow PUT with a known persisted run state."
+  requires none
+  ensures none
+  effects clock, fs, net.client, task
+{
+  let now_ms = 1000000;
+  let db_id = "orchestra-put!!!".as_bytes();
+  let mut store = open_orchestra_store(path.clone(), db_id.clone()).map_err(|error| 30)?;
+  let initial = "{\"workflow_id\":\"replace\",\"steps\":[{\"step_id\":\"before\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let workflow = parse_workflow(&initial).map_err(|error| 31)?;
+  let _ = save_workflow(&mut store, &workflow, &initial, now_ms).map_err(|error| 32)?;
+  let mut run = create_run(&mut store, &"run", &workflow, now_ms).map_err(|error| 33)?;
+  if run_state == RunState.Running || run_state == RunState.Succeeded || run_state == RunState.Failed {
+    let _ = poll_run(&mut store, &mut run, now_ms).map_err(|error| 34)?.ok_or(35)?;
+    if run_state == RunState.Succeeded {
+      let _ = complete_step(&mut store, &mut run, 0, 1, Outcome.Success("null".as_bytes()), now_ms).map_err(|error| 36)?;
+    }
+    if run_state == RunState.Failed {
+      let _ = complete_step(&mut store, &mut run, 0, 1, Outcome.PermanentFailure, now_ms).map_err(|error| 37)?;
+    }
+  }
+  if run_state == RunState.Cancelled {
+    let _ = cancel_run(&mut store, &mut run, now_ms).map_err(|error| 38)?;
+  }
+  if run_state == RunState.Paused {
+    if mixed {
+      let mut terminal = create_run(&mut store, &"finished", &workflow, now_ms).map_err(|error| 39)?;
+      let _ = poll_run(&mut store, &mut terminal, now_ms).map_err(|error| 40)?.ok_or(41)?;
+      let _ = complete_step(&mut store, &mut terminal, 0, 1, Outcome.Success("null".as_bytes()), now_ms).map_err(|error| 42)?;
+    }
+    let _ = close_orchestra_store(store).map_err(|error| 43)?;
+    let _ = persist_paused_fixture(&path, &db_id)?;
+    store = open_orchestra_store(path.clone(), db_id).map_err(|error| 44)?;
+  }
+  let stored = get_run_info(&mut store, &"run").map_err(|error| 45)?;
+  if stored.run_status() != run_state {
+    return Err(53);
+  }
+
+  let platform = "0123456789012345".as_bytes();
+  let key = Secret.from_bytes("01234567890123456789012345678901".as_bytes());
+  let token = issue_access_token(&key, &"sigil-orchestra", &platform, now_ms / 1000, 60).ok_or(46)?;
+  let mut roles = List.new();
+  let subject = user_subject(&platform).ok_or(51)?.to_string_utf8().map_err(|error| 52)?;
+  roles.push(role_entry(subject, Role.Operator));
+  let auth = new_auth_config(key, roles);
+  let telemetry = new_telemetry(8, 65537).ok_or(47)?;
+  let lock = Lock.new(new_orchestra_portal(store, new_process_manager(), telemetry));
+
+  let replacement = "{\"workflow_id\":\"replace\",\"steps\":[{\"step_id\":\"after\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let mut wire = "PUT /api/v1/workflows/replace HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer ".as_bytes();
+  wire.extend(&token);
+  wire.extend(&"\r\nContent-Length: ".as_bytes());
+  wire.extend(&decimal_text(replacement.byte_len()).as_bytes());
+  wire.extend(&"\r\n\r\n".as_bytes());
+  wire.extend(&replacement);
+  let request = parse_request(&wire).ok_or(48)?;
+  let response = handle_orchestra_http(&lock, &auth, &request, now_ms, 1, 1);
+  if response.status() != expected_status {
+    return Err(49);
+  }
+  if expected_status == 409 && response.body() != "{\"error\":\"conflicting_definition\"}".as_bytes() {
+    return Err(50);
+  }
+  return Ok(true);
+}
+
+fn test_replacement_states(path: &String) -> Result<Bool, Int>
+  intent "Cover all persisted run states and a mix of Paused and Succeeded."
+  requires none
+  ensures none
+  effects clock, fs, net.client, task
+{
+  let mut cases = List.new();
+  cases.push((RunState.Pending, false, 409));
+  cases.push((RunState.Running, false, 409));
+  cases.push((RunState.Paused, false, 409));
+  cases.push((RunState.Succeeded, false, 200));
+  cases.push((RunState.Failed, false, 200));
+  cases.push((RunState.Cancelled, false, 200));
+  cases.push((RunState.Paused, true, 409));
+  let mut i = 0;
+  while i < cases.len() {
+    let (run_state, mixed, expected_status) = cases.get(i).map(|entry| entry.clone()).ok_or(9)?;
+    let mut case_path = path.as_bytes();
+    case_path.extend(&decimal_text(i).as_bytes());
+    let directory = case_path.to_string_utf8().map_err(|error| 10)?;
+    let _ = test_replace_workflow(&directory, run_state, mixed, expected_status).map_err(|code| (i + 1) * 100 + code)?;
+    i = i + 1;
+  }
+  return Ok(true);
+}
+
+pub fn main() -> Int
+  intent "Check authentication, attempt timing, workflow replacement and telemetry recovery."
+  requires none
+  ensures none
+  effects clock, env, fs, net.client, task
 {
   let key = Secret.from_bytes("01234567890123456789012345678901".as_bytes());
   let token = issue_access_token(&key, &"sigil-orchestra", &"0123456789012345".as_bytes(), 1000, 60).unwrap_or(Bytes.new());
@@ -82,6 +224,13 @@ pub fn main() -> Int
   }
   if completes_before_deadline(950) != Some(true) || completes_before_deadline(1000) != Some(false) {
     return 8;
+  }
+  let path = env.get(&"ORCHESTRA_TEST_DB").unwrap_or("/tmp/orchestra_replace_test");
+  match test_replacement_states(&path) {
+    Ok(_) => {}
+    Err(code) => {
+      return code;
+    }
   }
   match new_telemetry(1, 65537) {
     Some(telemetry) => {

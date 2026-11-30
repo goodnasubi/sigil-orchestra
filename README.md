@@ -70,7 +70,7 @@ Linux x86-64 で Git、Rustup、C リンカーを用意し、`scripts/check.sh -
 | --- | --- | --- |
 | `GET /api/v1/workflows/{id}` | Viewer | 定義の取得 |
 | `POST /api/v1/workflows` | Operator | 定義の登録 |
-| `PUT /api/v1/workflows/{id}` | Operator | 定義の更新。未完了の Run がある場合は 409 |
+| `PUT /api/v1/workflows/{id}` | Operator | 定義の更新。対象ワークフローに未完了の Run（`Pending`、`Running`、`Paused`）が 1 件でもある場合は 409（`conflicting_definition`） |
 | `POST /api/v1/runs` | Operator | `{"workflow_id":"…","run_id":"…"}` で永続キューに登録。同じ Run ID は 409、未完了の Run が 16 件のときは 503（`run_capacity_exceeded`）。終端に達した Run の履歴は 30 日間保持し、その後に削除する |
 | `GET /api/v1/runs/{id}` | Viewer | Run の状態を取得 |
 | `POST /api/v1/runs/{id}/cancel` | Operator | Run のキャンセル |
