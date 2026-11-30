@@ -292,18 +292,21 @@ def exercise(proxy, orchestra, argus, fixture):
     assert json.loads(expect(200, "/api/v1/runs/cancel-me", viewer))["state"] == "cancelled"
     expect(200, "/api/v1/workflows/slow", operator, "PUT", slow_definition)
 
-    malicious = {
-        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "component": "test-source", "level": "INFO", "msg": "<script>test-source</script>",
-    }
-    conn = http.client.HTTPConnection(HOST, argus, timeout=10)
-    try:
-        conn.request("POST", "/ingest", body=(json.dumps(malicious) + "\n").encode())
-        response = conn.getresponse()
-        result = json.loads(response.read())
-        assert response.status == 200 and result["accepted"] == 1, result
-    finally:
-        conn.close()
+    def ingest_malicious():
+        malicious = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "component": "test-source", "level": "INFO", "msg": "<script>test-source</script>",
+        }
+        conn = http.client.HTTPConnection(HOST, argus, timeout=10)
+        try:
+            conn.request("POST", "/ingest", body=(json.dumps(malicious) + "\n").encode())
+            response = conn.getresponse()
+            result = json.loads(response.read())
+            assert response.status == 200 and result["accepted"] == 1, result
+        finally:
+            conn.close()
+
+    ingest_malicious()
     state = wait_for(
         lambda: json.loads(expect(200, "/api/v1/portal", viewer)),
         lambda data: data["metrics"] and data["metrics"]["samples"] > 0
@@ -312,7 +315,14 @@ def exercise(proxy, orchestra, argus, fixture):
     assert state["components"][0]["name"] == "echo"
     assert state["argus_components"]["components"]
     assert any(entry["msg"] == "run_succeeded" for entry in state["logs"]["logs"])
-    html = expect(200, "/dashboard", cookie)
+    # The dashboard lists only the newest 20 Argus logs, and Orchestra's own telemetry batches can arrive
+    # after the ingest above and push the entry out of that window. Ingest again until it is shown, so
+    # the escaping check does not depend on batch timing.
+    for _ in range(5):
+        html = expect(200, "/dashboard", cookie)
+        if "&lt;script&gt;test-source&lt;/script&gt;" in html:
+            break
+        ingest_malicious()
     assert "部品の死活状態（Argus）" in html and "実行中の Run（Argus 集計）" in html
     assert "&lt;script&gt;test-source&lt;/script&gt;" in html
     assert "<script>test-source</script>" not in html
