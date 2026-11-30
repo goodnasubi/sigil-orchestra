@@ -2,6 +2,8 @@
 set -euo pipefail
 
 sigil_sha=d7ac5a98e76057e943217a30375a18b1468c2496
+# 更新時の注意: sigil/orchestra_process.sigil の stop_component は Container の内部キー "restart:<id>" を直接削除する。
+# container_sha を更新したらキー形式と公開の消去 API の有無を再確認すること。
 container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
 summon_sha=54d2781bfe7c3e7e05956552611c3a2c8456f45d

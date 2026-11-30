@@ -6,6 +6,7 @@ use container.reconcile_loop.inject_instance_state;
 use container.reconcile_state.disabled_health_check;
 use container.reconcile_state.new_health_check_spec;
 use container.reconciler.instance_id_for;
+use herald_client.Client;
 use herald_client.connect;
 use herald_server.default_config;
 use herald_server.listen_on;
@@ -15,6 +16,7 @@ use herald_server.share_hub;
 use herald_server.with_data_dir;
 use herald_server.with_listen;
 use herald_server.with_queue;
+use herald_wire.Leased;
 use orchestra.Dispatch;
 use orchestra.Outcome;
 use orchestra.Run;
@@ -24,11 +26,13 @@ use orchestra_external.completion_outcome;
 use orchestra_external.enqueue_step;
 use orchestra_external.invoke_summon;
 use orchestra_external.receive_completion;
+use orchestra_process.ProcessError;
 use orchestra_process.component_state;
 use orchestra_process.new_process_manager;
 use orchestra_process.register_component;
 use orchestra_process.restart_component;
 use orchestra_process.restart_count;
+use orchestra_process.run_process_step;
 use orchestra_process.run_supervision_loop;
 use orchestra_process.start_component;
 use orchestra_process.state_name;
@@ -92,6 +96,18 @@ fn process_cases() -> Result<Int, Int>
   if state_name(&gave_up) != "gave_up" || restart_count(&mut manager, &name) != 1 {
     return Err(22);
   }
+  match start_component(&mut manager, &name, 3019) {
+    Err(ProcessError.GaveUp) => {}
+    _ => {
+      return Err(37);
+    }
+  }
+  match run_process_step(&mut manager, &name, &"start", 3019) {
+    Outcome.PermanentFailure => {}
+    _ => {
+      return Err(38);
+    }
+  }
   restart_component(&mut manager, &name, 3020).map_err(|error| 23)?;
   inject_instance_state(&mut manager.runtime, &id, &"stopped", 0, 0, 0);
   run_supervision_loop(&mut manager, 3030, 1000, 3).map_err(|error| 24)?;
@@ -116,6 +132,27 @@ fn process_cases() -> Result<Int, Int>
   let unhealthy = component_state(&manager, &probe).map_err(|error| 35)?;
   if report.unhealthy.len() != 1 || state_name(&unhealthy) != "unhealthy" {
     return Err(36);
+  }
+  match register_component(&mut manager, "bad-kind".clone(), digest.clone(), "sometimes", 1, 1000, disabled_health_check()) {
+    Err(ProcessError.InvalidPolicy) => {}
+    _ => {
+      return Err(39);
+    }
+  }
+  match register_component(&mut manager, "bad-retries".clone(), digest.clone(), "always", 0 - 1, 1000, disabled_health_check()) {
+    Err(ProcessError.InvalidPolicy) => {}
+    _ => {
+      return Err(80);
+    }
+  }
+  match register_component(&mut manager, "bad-backoff".clone(), digest.clone(), "always", 1, 0 - 1, disabled_health_check()) {
+    Err(ProcessError.InvalidPolicy) => {}
+    _ => {
+      return Err(81);
+    }
+  }
+  if component_state(&manager, &"bad-kind").is_ok() || component_state(&manager, &"bad-retries").is_ok() || component_state(&manager, &"bad-backoff").is_ok() {
+    return Err(82);
   }
   return Ok(0);
 }
@@ -226,6 +263,51 @@ fn summon_transport(path: &String, body: &Bytes, id: &String) -> Option<HttpResp
   };
 }
 
+fn send_none(path: &String, body: &Bytes, id: &String) -> Option<HttpResponse>
+  intent "Simulate a connection failure."
+  requires none
+  ensures none
+  effects none
+{
+  return None;
+}
+
+fn send_408(path: &String, body: &Bytes, id: &String) -> Option<HttpResponse>
+  intent "Simulate a request timeout response."
+  requires none
+  ensures none
+  effects none
+{
+  return Some(HttpResponse.new(408, Bytes.new()));
+}
+
+fn send_429(path: &String, body: &Bytes, id: &String) -> Option<HttpResponse>
+  intent "Simulate a rate-limit response."
+  requires none
+  ensures none
+  effects none
+{
+  return Some(HttpResponse.new(429, Bytes.new()));
+}
+
+fn send_503(path: &String, body: &Bytes, id: &String) -> Option<HttpResponse>
+  intent "Simulate a server failure response."
+  requires none
+  ensures none
+  effects none
+{
+  return Some(HttpResponse.new(503, Bytes.new()));
+}
+
+fn send_401(path: &String, body: &Bytes, id: &String) -> Option<HttpResponse>
+  intent "Simulate an authentication failure response."
+  requires none
+  ensures none
+  effects none
+{
+  return Some(HttpResponse.new(401, Bytes.new()));
+}
+
 fn summon_cases() -> Result<Int, Int>
   intent "Map the pinned Summon HTTP success and missing-function response to workflow outcomes."
   requires none
@@ -249,6 +331,179 @@ fn summon_cases() -> Result<Int, Int>
     _ => {
       return Err(42);
     }
+  }
+  match invoke_summon(&echo, &"{}".as_bytes(), send_none) {
+    Outcome.TransientFailure => {}
+    _ => {
+      return Err(43);
+    }
+  }
+  match invoke_summon(&echo, &"{}".as_bytes(), send_408) {
+    Outcome.TransientFailure => {}
+    _ => {
+      return Err(44);
+    }
+  }
+  match invoke_summon(&echo, &"{}".as_bytes(), send_429) {
+    Outcome.TransientFailure => {}
+    _ => {
+      return Err(45);
+    }
+  }
+  match invoke_summon(&echo, &"{}".as_bytes(), send_503) {
+    Outcome.TransientFailure => {}
+    _ => {
+      return Err(46);
+    }
+  }
+  match invoke_summon(&echo, &"{}".as_bytes(), send_401) {
+    Outcome.PermanentFailure => {}
+    _ => {
+      return Err(47);
+    }
+  }
+  return Ok(0);
+}
+
+fn deliver(client: &mut Client, dispatch: &Dispatch, rest: &String) -> Result<Leased, Int>
+  intent "Put one completion event for the dispatch on the shared reply queue and lease it."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let mut event = "{\"step_run_id\":\"".as_bytes();
+  event.extend(&dispatch.step_run_id().as_bytes());
+  event.extend(&"\"".as_bytes());
+  event.extend(&rest.as_bytes());
+  event.extend(&"}".as_bytes());
+  return deliver_raw(&mut client, event);
+}
+
+fn deliver_raw(client: &mut Client, event: Bytes) -> Result<Leased, Int>
+  intent "Put raw bytes on the shared reply queue and lease them."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  client.enqueue(&"results", event, 0, 0).map_err(|error| 100)?;
+  return receive_completion(&mut client, &"results").map_err(|error| 101)?.ok_or(102);
+}
+
+fn completion_error_cases(client: &mut Client) -> Result<Int, Int>
+  intent "Check retry/failed statuses, malformed events, addressing order and redelivery after a save."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let dispatch = dispatch_for(&"{\"type\":\"queue\",\"name\":\"jobs\"}", "queue-err")?;
+  let other = dispatch_for(&"{\"type\":\"queue\",\"name\":\"jobs\"}", "other-err")?;
+  let retry = deliver(&mut client, &dispatch, &",\"status\":\"retry\"")?;
+  match completion_outcome(&retry, &dispatch).map_err(|error| 110)? {
+    Some(Outcome.TransientFailure) => {}
+    _ => {
+      return Err(111);
+    }
+  }
+  acknowledge_completion(&mut client, &"results", &retry).map_err(|error| 112)?;
+  let failed = deliver(&mut client, &dispatch, &",\"status\":\"failed\"")?;
+  match completion_outcome(&failed, &dispatch).map_err(|error| 113)? {
+    Some(Outcome.PermanentFailure) => {}
+    _ => {
+      return Err(114);
+    }
+  }
+  acknowledge_completion(&mut client, &"results", &failed).map_err(|error| 115)?;
+  // Redelivery after a save: nack makes the same event visible again and it decodes identically.
+  let mut ok_event = "{\"step_run_id\":\"".as_bytes();
+  ok_event.extend(&dispatch.step_run_id().as_bytes());
+  ok_event.extend(&"\",\"status\":\"ok\",\"output\":{\"n\":1}}".as_bytes());
+  client.enqueue(&"results", ok_event, 0, 3).map_err(|error| 126)?;
+  let ok = receive_completion(&mut client, &"results").map_err(|error| 127)?.ok_or(128)?;
+  match completion_outcome(&ok, &dispatch).map_err(|error| 116)? {
+    Some(Outcome.Success(_)) => {}
+    _ => {
+      return Err(117);
+    }
+  }
+  client.nack(&"results", ok.id, &ok.lease_token, 0).map_err(|error| 118)?;
+  let again = receive_completion(&mut client, &"results").map_err(|error| 119)?.ok_or(120)?;
+  if again.id != ok.id {
+    return Err(121);
+  }
+  match completion_outcome(&again, &dispatch).map_err(|error| 122)? {
+    Some(Outcome.Success(output)) => {
+      if output != "{\"n\":1}".as_bytes() {
+        return Err(123);
+      }
+    }
+    _ => {
+      return Err(124);
+    }
+  }
+  acknowledge_completion(&mut client, &"results", &again).map_err(|error| 125)?;
+  // Invalid events addressed to this attempt.
+  let bad_status = deliver(&mut client, &dispatch, &",\"status\":\"weird\"")?;
+  if completion_outcome(&bad_status, &dispatch).is_ok() {
+    return Err(130);
+  }
+  acknowledge_completion(&mut client, &"results", &bad_status).map_err(|error| 131)?;
+  let ok_no_output = deliver(&mut client, &dispatch, &",\"status\":\"ok\"")?;
+  if completion_outcome(&ok_no_output, &dispatch).is_ok() {
+    return Err(132);
+  }
+  acknowledge_completion(&mut client, &"results", &ok_no_output).map_err(|error| 133)?;
+  let retry_with_output = deliver(&mut client, &dispatch, &",\"status\":\"retry\",\"output\":{}")?;
+  if completion_outcome(&retry_with_output, &dispatch).is_ok() {
+    return Err(134);
+  }
+  acknowledge_completion(&mut client, &"results", &retry_with_output).map_err(|error| 135)?;
+  let unknown_own = deliver(&mut client, &dispatch, &",\"status\":\"retry\",\"extra\":1")?;
+  if completion_outcome(&unknown_own, &dispatch).is_ok() {
+    return Err(136);
+  }
+  acknowledge_completion(&mut client, &"results", &unknown_own).map_err(|error| 137)?;
+  let dup_status = deliver(&mut client, &dispatch, &",\"status\":\"retry\",\"status\":\"failed\"")?;
+  if completion_outcome(&dup_status, &dispatch).is_ok() {
+    return Err(138);
+  }
+  acknowledge_completion(&mut client, &"results", &dup_status).map_err(|error| 139)?;
+  let dup_output = deliver(&mut client, &dispatch, &",\"status\":\"ok\",\"output\":{},\"output\":{}")?;
+  if completion_outcome(&dup_output, &dispatch).is_ok() {
+    return Err(140);
+  }
+  acknowledge_completion(&mut client, &"results", &dup_output).map_err(|error| 141)?;
+  let dup_id = deliver(&mut client, &dispatch, &",\"step_run_id\":\"x\",\"status\":\"retry\"")?;
+  if completion_outcome(&dup_id, &dispatch).is_ok() {
+    return Err(142);
+  }
+  acknowledge_completion(&mut client, &"results", &dup_id).map_err(|error| 143)?;
+  let not_object = deliver_raw(&mut client, "[1]".as_bytes())?;
+  if completion_outcome(&not_object, &dispatch).is_ok() {
+    return Err(144);
+  }
+  acknowledge_completion(&mut client, &"results", &not_object).map_err(|error| 145)?;
+  let not_json = deliver_raw(&mut client, "not json".as_bytes())?;
+  if completion_outcome(&not_json, &dispatch).is_ok() {
+    return Err(146);
+  }
+  acknowledge_completion(&mut client, &"results", &not_json).map_err(|error| 147)?;
+  let no_id = deliver_raw(&mut client, "{\"status\":\"retry\"}".as_bytes())?;
+  if completion_outcome(&no_id, &dispatch).is_ok() {
+    return Err(148);
+  }
+  acknowledge_completion(&mut client, &"results", &no_id).map_err(|error| 149)?;
+  // Events addressed to another attempt are skipped without inspecting the other fields.
+  let elsewhere = deliver(&mut client, &other, &",\"status\":2,\"extra\":1")?;
+  match completion_outcome(&elsewhere, &dispatch).map_err(|error| 150)? {
+    None => {}
+    _ => {
+      return Err(151);
+    }
+  }
+  acknowledge_completion(&mut client, &"results", &elsewhere).map_err(|error| 152)?;
+  let stats = client.inspect(&"results").map_err(|error| 153)?;
+  if stats.leased != 0 || stats.ready != 0 {
+    return Err(154);
   }
   return Ok(0);
 }
@@ -294,6 +549,7 @@ fn queue_flow(port: Int) -> Result<Int, Int>
   if stats.leased != 0 || stats.ready != 0 {
     return Err(66);
   }
+  completion_error_cases(&mut client)?;
   return Ok(0);
 }
 
@@ -318,7 +574,11 @@ pub fn main() -> Int
   let mut config = with_listen(default_config(), "127.0.0.1", 0);
   config = with_queue(config, "jobs");
   config = with_queue(config, "results");
-  config = with_data_dir(config, env.get(&"ORCHESTRA_TEST_QUEUE_DB").unwrap_or("/tmp/orchestra_stage3_db"));
+  let data_dir = env.get(&"ORCHESTRA_TEST_QUEUE_DB").unwrap_or("");
+  if data_dir == "" {
+    return 72;
+  }
+  config = with_data_dir(config, data_dir);
   match open_hub(config) {
     Ok(hub) => {
       match listen_on(&hub.config) {
