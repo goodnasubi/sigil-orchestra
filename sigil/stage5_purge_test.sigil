@@ -1,0 +1,262 @@
+module stage5_purge_test
+  targets server
+  trust none
+
+use db.database.begin_tx;
+use db.database.close_database;
+use db.database.open_database;
+use db.database.tx_commit;
+use db.database.tx_rollback;
+use db.relation.ScanOrder;
+use db.relation.rel_get;
+use db.relation.rel_replace;
+use db.relation.rel_scan;
+use db.types.Value;
+use orchestra.Outcome;
+use orchestra.RunState;
+use orchestra.Workflow;
+use orchestra.parse_workflow;
+use orchestra_persistence.OrchestraStore;
+use orchestra_persistence.OrchestraStoreError;
+use orchestra_persistence.RunInfo;
+use orchestra_persistence.cancel_run;
+use orchestra_persistence.close_orchestra_store;
+use orchestra_persistence.complete_step;
+use orchestra_persistence.create_run;
+use orchestra_persistence.find_live_runs;
+use orchestra_persistence.get_run_info;
+use orchestra_persistence.get_step_output;
+use orchestra_persistence.load_workflow;
+use orchestra_persistence.open_orchestra_store;
+use orchestra_persistence.poll_run;
+use orchestra_persistence.purge_expired_runs;
+use orchestra_persistence.resume_run;
+use orchestra_persistence.save_workflow;
+
+fn checked<T, E>(outcome: Result<T, E>, code: Int) -> Result<T, Int>
+  intent "Identify a failing operation by its assertion code."
+  requires none
+  ensures none
+  effects none
+{
+  return outcome.map_err(|error| code);
+}
+
+fn expect(condition: Bool, code: Int) -> Result<Bool, Int>
+  intent "Identify a failing condition by its assertion code."
+  requires none
+  ensures none
+  effects none
+{
+  if !condition {
+    return Err(code);
+  }
+  return Ok(true);
+}
+
+fn seed_terminal(store: &mut OrchestraStore, workflow: &Workflow, id: &String, status: RunState, now: Int, output: &Bytes) -> Result<Bool, Int>
+  intent "Finish a run after persisting a multi-chunk output."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut run = checked(create_run(&mut store, &id, &workflow, 100), 11)?;
+  expect(checked(poll_run(&mut store, &mut run, 200), 12)?.is_some(), 13)?;
+  checked(complete_step(&mut store, &mut run, 0, 1, Outcome.Success(output.clone()), 300), 14)?;
+  expect(checked(poll_run(&mut store, &mut run, 400), 15)?.is_some(), 16)?;
+  if status == RunState.Cancelled {
+    checked(cancel_run(&mut store, &mut run, now), 17)?;
+  } else {
+    let outcome = match status {
+      RunState.Succeeded => Outcome.Success("null".as_bytes()),
+      _ => Outcome.PermanentFailure,
+    };
+    checked(complete_step(&mut store, &mut run, 1, 1, outcome, now), 18)?;
+  }
+  expect(run.status() == status, 19)?;
+  return Ok(true);
+}
+
+fn set_paused_fixture(path: &String, db_id: &Bytes) -> Result<Bool, Int>
+  intent "Write a persisted Paused fixture without adding a production pause API."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = checked(open_database(path.clone(), db_id.clone()), 21)?;
+  let mut tx = checked(begin_tx(&mut database), 22)?;
+  let stored = checked(rel_get(&database, &mut tx, &"orch_runs", &Value.StrVal("paused")), 23)?.ok_or(24)?;
+  let mut row = List.new();
+  let mut i = 0;
+  while i < stored.len() {
+    if i == 2 {
+      row.push(Value.IntVal(4));
+    } else {
+      match stored.get(i) {
+        Some(value) => {
+          row.push(value.clone());
+        }
+        None => {
+          return Err(25);
+        }
+      }
+    }
+    i = i + 1;
+  }
+  checked(rel_replace(&database, &mut tx, &"orch_runs", &row), 26)?;
+  checked(tx_commit(&mut tx, &mut database), 27)?;
+  checked(close_database(database), 28)?;
+  return Ok(true);
+}
+
+fn sweep(store: &mut OrchestraStore, now: Int) -> Result<Bool, Int>
+  intent "Walk every pagination cursor at a fixed test time."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut after = None;
+  let mut pages = 0;
+  while true {
+    after = checked(purge_expired_runs(&mut store, now, &after), 31)?;
+    pages = pages + 1;
+    if after.is_none() {
+      expect(pages > 1, 32)?;
+      return Ok(true);
+    }
+    expect(pages < 6, 33)?;
+  }
+  return Err(34);
+}
+
+fn check_relations(path: &String, db_id: &Bytes) -> Result<Bool, Int>
+  intent "Verify that storage rows and output chunks were removed with the run metadata."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = checked(open_database(path.clone(), db_id.clone()), 41)?;
+  let mut tx = checked(begin_tx(&mut database), 42)?;
+  let steps = checked(rel_scan(&database, &mut tx, &"orch_run_steps", &None, &None, &ScanOrder.Asc, -1), 43)?;
+  let outputs = checked(rel_scan(&database, &mut tx, &"orch_step_outputs", &None, &None, &ScanOrder.Asc, -1), 44)?;
+  expect(steps.len() == 20, 45)?;
+  expect(outputs.is_empty(), 46)?;
+  let _ = tx_rollback(&mut tx, &mut database);
+  checked(close_database(database), 47)?;
+  return Ok(true);
+}
+
+fn check_live_states(store: &mut OrchestraStore) -> Result<Bool, Int>
+  intent "Confirm startup recovery discovers all live runs while ignoring every terminal state."
+  requires none
+  ensures none
+  effects fs
+{
+  let ids = checked(find_live_runs(&mut store, true), 101)?;
+  expect(ids.len() == 10, 102)?;
+  let mut pending = false;
+  let mut running = false;
+  let mut paused = false;
+  let mut i = 0;
+  while i < ids.len() {
+    let id = ids.get(i).map(|value| value.clone()).ok_or(103)?;
+    expect(id != "succeeded" && id != "older" && id != "failed" && id != "cancelled", 104)?;
+    pending = pending || id == "pending";
+    running = running || id == "running";
+    paused = paused || id == "paused";
+    i = i + 1;
+  }
+  expect(pending && running && paused, 105)?;
+  let resumed = checked(resume_run(&mut store, &"paused", 1000), 106)?;
+  expect(resumed.status() == RunState.Paused, 107)?;
+  return Ok(true);
+}
+
+fn not_found(info: Result<RunInfo, OrchestraStoreError>) -> Bool
+  intent "Distinguish a purged run from a storage error."
+  requires none
+  ensures none
+  effects none
+{
+  return match info {
+    Err(OrchestraStoreError.NotFound) => true,
+    _ => false,
+  };
+}
+
+fn test_purge(path: &String) -> Result<Bool, Int>
+  intent "Check terminal retention on both sides of the boundary and retain all nonterminal runs."
+  requires none
+  ensures none
+  effects fs
+{
+  let db_id = "orchestra-purge!".as_bytes();
+  let definition = "{\"workflow_id\":\"purge\",\"steps\":[{\"step_id\":\"first\",\"input\":{\"keep\":true},\"target\":{\"type\":\"summon\",\"name\":\"first\"}},{\"step_id\":\"last\",\"depends_on\":[\"first\"],\"target\":{\"type\":\"summon\",\"name\":\"last\"}}]}".as_bytes();
+  let workflow = checked(parse_workflow(&definition), 51)?;
+  let mut store = checked(open_orchestra_store(path.clone(), db_id.clone()), 52)?;
+  checked(save_workflow(&mut store, &workflow, &definition, 100), 53)?;
+
+  let mut output = Bytes.new();
+  output.push(34);
+  let mut i = 0;
+  while i < 3100 {
+    output.push(97);
+    i = i + 1;
+  }
+  output.push(34);
+  seed_terminal(&mut store, &workflow, &"succeeded", RunState.Succeeded, 1000, &output)?;
+  seed_terminal(&mut store, &workflow, &"failed", RunState.Failed, 1000, &output)?;
+  seed_terminal(&mut store, &workflow, &"cancelled", RunState.Cancelled, 1000, &output)?;
+  seed_terminal(&mut store, &workflow, &"older", RunState.Succeeded, 999, &output)?;
+
+  checked(create_run(&mut store, &"pending", &workflow, 100), 54)?;
+  let mut running = checked(create_run(&mut store, &"running", &workflow, 100), 55)?;
+  expect(checked(poll_run(&mut store, &mut running, 200), 56)?.is_some(), 57)?;
+  checked(create_run(&mut store, &"paused", &workflow, 100), 58)?;
+  checked(create_run(&mut store, &"pending-a", &workflow, 100), 59)?;
+  checked(create_run(&mut store, &"pending-b", &workflow, 100), 60)?;
+  checked(create_run(&mut store, &"pending-c", &workflow, 100), 61)?;
+  checked(create_run(&mut store, &"pending-d", &workflow, 100), 62)?;
+  checked(create_run(&mut store, &"pending-e", &workflow, 100), 63)?;
+  checked(create_run(&mut store, &"pending-f", &workflow, 100), 64)?;
+  checked(create_run(&mut store, &"pending-g", &workflow, 100), 65)?;
+  checked(close_orchestra_store(store), 66)?;
+  set_paused_fixture(&path, &db_id)?;
+
+  let mut history = checked(open_orchestra_store(path.clone(), db_id.clone()), 67)?;
+  check_live_states(&mut history)?;
+  sweep(&mut history, 2592000999)?;
+  expect(checked(get_run_info(&mut history, &"succeeded"), 68)?.run_status() == RunState.Succeeded, 69)?;
+  expect(checked(get_run_info(&mut history, &"failed"), 70)?.run_status() == RunState.Failed, 71)?;
+  expect(checked(get_run_info(&mut history, &"cancelled"), 72)?.run_status() == RunState.Cancelled, 73)?;
+  expect(checked(get_step_output(&mut history, &"succeeded", 0), 74)? == Some(output.clone()), 75)?;
+  expect(checked(get_step_output(&mut history, &"failed", 0), 76)? == Some(output.clone()), 77)?;
+  expect(checked(get_step_output(&mut history, &"cancelled", 0), 78)? == Some(output), 79)?;
+  expect(not_found(get_run_info(&mut history, &"older")), 80)?;
+
+  sweep(&mut history, 2592001000)?;
+  expect(not_found(get_run_info(&mut history, &"succeeded")), 81)?;
+  expect(not_found(get_run_info(&mut history, &"failed")), 82)?;
+  expect(not_found(get_run_info(&mut history, &"cancelled")), 83)?;
+  expect(checked(get_run_info(&mut history, &"pending"), 84)?.run_status() == RunState.Pending, 85)?;
+  expect(checked(get_run_info(&mut history, &"running"), 86)?.run_status() == RunState.Running, 87)?;
+  expect(checked(get_run_info(&mut history, &"paused"), 88)?.run_status() == RunState.Paused, 89)?;
+  let saved = checked(load_workflow(&mut history, &"purge"), 90)?;
+  expect(saved.definition_json() == Ok(definition), 91)?;
+  sweep(&mut history, 2592001000)?;
+  checked(close_orchestra_store(history), 92)?;
+  return check_relations(&path, &db_id);
+}
+
+pub fn main() -> Int
+  intent "Run history purge boundary tests."
+  requires none
+  ensures none
+  effects env, fs
+{
+  let path = env.get(&"ORCHESTRA_TEST_DB").unwrap_or("/tmp/orchestra_purge_test");
+  return match test_purge(&path) {
+    Ok(_) => 0,
+    Err(code) => code,
+  };
+}

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Stage 2 Durability Test for sigil-orchestra.
+"""Stage 2 and Stage 5 durability test for sigil-orchestra.
 
 Verifies crash recovery and state durability across process force-kill (SIGKILL).
 Phase 1: Workflow definition saved, step 0 succeeded, step 1 enters Running, then process is SIGKILL'd.
 Phase 2: Process restarted, verifies running runs detected, step 0 is NOT re-executed, step 1 resumed,
-and workflow runs to completion (Succeeded).
+and the workflow succeeds after completing a 3599-second step near its virtual deadline.
 """
 
 import os
@@ -40,7 +40,7 @@ def run_durability_test(binary_path: str) -> None:
         )
 
         ready = False
-        start_time = time.time()
+        start_time = time.monotonic()
         timeout = 30.0
 
         # Wait for ORCHESTRA_DURABILITY_READY signal on stdout, bounded by the deadline
@@ -48,7 +48,7 @@ def run_durability_test(binary_path: str) -> None:
         stdout_fd = proc1.stdout.fileno()
         buf = b""
         while not ready:
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             rlist, _, _ = select.select([stdout_fd], [], [], remaining)
@@ -62,7 +62,7 @@ def run_durability_test(binary_path: str) -> None:
                 raw, buf = buf.split(b"\n", 1)
                 stripped = raw.decode("utf-8", "replace").strip()
                 print(f"[Phase 1 output] {stripped}")
-                if "ORCHESTRA_DURABILITY_READY" in stripped:
+                if stripped == "ORCHESTRA_DURABILITY_READY":
                     ready = True
                     break
 
@@ -76,7 +76,8 @@ def run_durability_test(binary_path: str) -> None:
         print("[Durability Test] Process ready. Sending SIGKILL to simulate abrupt crash...")
         proc1.send_signal(signal.SIGKILL)
         proc1.wait()
-        print(f"[Durability Test] Phase 1 terminated with exit code: {proc1.returncode}")
+        if proc1.returncode != -signal.SIGKILL:
+            raise RuntimeError(f"Phase 1 did not terminate by SIGKILL: {proc1.returncode}")
 
         # Phase 2: Restart process and verify recovery from persistence
         print("[Durability Test] Launching Phase 2 (Recovery & Resume)...")
@@ -105,7 +106,8 @@ def run_durability_test(binary_path: str) -> None:
         print("  - Database survived SIGKILL cleanly")
         print("  - Running run detected on restart")
         print("  - Completed step 0 was NOT re-executed (output preserved)")
-        print("  - Interrupted step 1 resumed from Pending state")
+        print("  - Interrupted step 1 resumed with the same step_run_id")
+        print("  - 3599-second step completed 1 ms before its virtual deadline")
         print("  - Workflow progressed to Succeeded")
 
 

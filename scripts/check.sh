@@ -129,3 +129,31 @@ printf 'Stage 4 HTTP, dashboard and telemetry tests passed.\n'
 "$sigil" build --root "$sigix_root" "$sigix_root/main.sigil" main -o "$scratch/sigix-server"
 python3 "$repo_root/tests/stage4_http.py" "$scratch/orchestra-server" "$scratch/sigix-server" "$scratch/argus-test-server"
 printf 'Stage 4 sigix and Argus integration passed.\n'
+
+# Stage 5: workflow resource boundaries and history retention
+"$sigil" check --root "$stage_root" "$stage_root/stage5_boundaries_test.sigil"
+"$sigil" build --root "$stage_root" "$stage_root/stage5_boundaries_test.sigil" main -o "$scratch/stage5-boundaries"
+boundary_case=$("$scratch/stage5-boundaries")
+if [[ $boundary_case != 0 ]]; then
+  printf 'Stage 5 boundary test failed with case %s.\n' "$boundary_case" >&2
+  exit 1
+fi
+
+"$sigil" check --root "$stage_root" "$stage_root/stage5_purge_test.sigil"
+"$sigil" build --root "$stage_root" "$stage_root/stage5_purge_test.sigil" main -o "$scratch/stage5-purge"
+purge_case=$(ORCHESTRA_TEST_DB="$scratch/stage5_db" "$scratch/stage5-purge" | tail -n 1)
+if [[ $purge_case != 0 ]]; then
+  printf 'Stage 5 history purge test failed with case %s.\n' "$purge_case" >&2
+  exit 1
+fi
+printf 'Stage 5 resource boundary and history purge tests passed.\n'
+
+# Short, seed-fixed parser mutation run for ADR 0020 G2.
+"$sigil" build --root "$stage_root" "$stage_root/stage5_boundaries_test.sigil" workflow_fuzz_digest -o "$scratch/stage5-fuzz"
+fuzz_native=$("$scratch/stage5-fuzz")
+fuzz_evaluator=$("$sigil" run --root "$stage_root" "$stage_root/stage5_boundaries_test.sigil" workflow_fuzz_digest)
+if [[ ! $fuzz_native =~ ^[0-9]+$ || $fuzz_native != "$fuzz_evaluator" ]]; then
+  printf 'Stage 5 workflow fuzz seed 7291 failed: evaluator=%s native=%s.\n' "$fuzz_evaluator" "$fuzz_native" >&2
+  exit 1
+fi
+printf 'Stage 5 workflow fuzz passed in the SIR evaluator and native executable.\n'

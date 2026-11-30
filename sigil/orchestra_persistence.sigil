@@ -1221,7 +1221,7 @@ pub fn find_live_runs(store: &mut OrchestraStore, include_pending: Bool) -> Resu
     match rows.get(i) {
       Some(r) => {
         let st = int_at(&r, 2)?;
-        if st == 1 || (include_pending && (st == 0 || st == 2)) {
+        if st == 1 || (include_pending && (st == 0 || st == 4)) {
           running_ids.push(str_at(&r, 0)?);
         }
       }
@@ -1230,6 +1230,88 @@ pub fn find_live_runs(store: &mut OrchestraStore, include_pending: Bool) -> Resu
     i = i + 1;
   }
   return Ok(running_ids);
+}
+
+fn delete_run_history(database: &Database, tx: &mut Tx, run_id: &String) -> Result<Bool, OrchestraStoreError>
+  intent "Delete a run and its owned progress rows and output chunks in the same transaction."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut index = 0;
+  let mut more_steps = true;
+  while index < 64 && more_steps {
+    let key = step_row_key(&run_id, index);
+    match get_row(&database, &mut tx, &"orch_run_steps", &key)? {
+      Some(row) => {
+        let size = int_at(&row, 6)?;
+        let chunk_limit = chunk_size();
+        let mut part = 0;
+        while part * chunk_limit < size {
+          let output_key = output_chunk_key(&run_id, index, part);
+          let _ = rel_delete(&database, &mut tx, &"orch_step_outputs", &output_key).map_err(|e| map_db_error(&e))?;
+          part = part + 1;
+        }
+        let _ = rel_delete(&database, &mut tx, &"orch_run_steps", &key).map_err(|e| map_db_error(&e))?;
+      }
+      None => {
+        more_steps = false;
+      }
+    }
+    index = index + 1;
+  }
+  return rel_delete(&database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone())).map_err(|e| map_db_error(&e));
+}
+
+pub fn purge_expired_runs(store: &mut OrchestraStore, now_ms: Int, after: &Option<String>) -> Result<Option<String>, OrchestraStoreError>
+  intent "Purge one bounded page of runs terminal for at least 30 days and return the continuation key."
+  requires none
+  ensures none
+  effects fs
+{
+  if store.stopped {
+    return Err(OrchestraStoreError.Stopped);
+  }
+  let cutoff = now_ms - 2592000000;
+  let page_size = 8;
+  let lower = match after {
+    Some(id) => Some(Value.StrVal(id.clone())),
+    None => None,
+  };
+  let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+  let scanned = rel_scan(&store.database, &mut tx, &"orch_runs", &lower, &None, &ScanOrder.Asc, page_size);
+  let _ = tx_rollback(&mut tx, &mut store.database);
+  let rows = scanned.map_err(|e| map_db_error(&e))?;
+  let mut i = 0;
+  let mut last_id = None;
+  while i < rows.len() {
+    let row = rows.get(i).map(|value| value.clone()).ok_or(OrchestraStoreError.Corrupt)?;
+    let id = str_at(&row, 0)?;
+    let status = int_at(&row, 2)?;
+    let updated = int_at(&row, 10)?;
+    let at_cursor = match after {
+      Some(previous) => id == previous,
+      None => false,
+    };
+    if !at_cursor && (status == 2 || status == 3 || status == 5) && updated <= cutoff {
+      let mut deletion = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
+      match delete_run_history(&store.database, &mut deletion, &id) {
+        Ok(_) => {
+          finish_tx(&mut store, &mut deletion)?;
+        }
+        Err(error) => {
+          let _ = tx_rollback(&mut deletion, &mut store.database);
+          return Err(error);
+        }
+      }
+    }
+    last_id = Some(id);
+    i = i + 1;
+  }
+  if rows.len() == page_size {
+    return Ok(last_id);
+  }
+  return Ok(None);
 }
 
 pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> Result<Run, OrchestraStoreError>
@@ -1351,6 +1433,9 @@ pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> R
     resumed_attempt = pre_attempt;
     resumed_since = now_ms;
     resumed_delay = 0;
+  }
+  if persisted_status == 4 {
+    final_status = RunState.Paused;
   }
 
   let mut updated_run_row = List.new();

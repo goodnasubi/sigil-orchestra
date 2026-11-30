@@ -59,12 +59,15 @@ class RuneSession(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ("/slow", "/delayed"):
+        if self.path not in ("/slow", "/delayed", "/capacity-hold"):
             self.send_error(404)
             return
         self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/delayed":
             time.sleep(1.3)
+        elif self.path == "/capacity-hold":
+            self.server.capacity_started.set()
+            self.server.release_capacity.wait(timeout=25)
         else:
             self.server.step_started.set()
             self.server.release_step.wait(timeout=5)
@@ -289,6 +292,54 @@ def exercise(proxy, orchestra, argus, fixture):
         conn.close()
 
 
+def exercise_capacity(port, fixture):
+    operator = {"Authorization": bearer(OPERATOR)}
+    workflow = {
+        "workflow_id": "capacity",
+        "steps": [{
+            "step_id": "hold",
+            "target": {"type": "http", "url": f"http://{HOST}:{fixture.server_port}/capacity-hold"},
+            "timeout_seconds": 30,
+            "retry": {"max_retries": 0},
+        }],
+    }
+    assert request(port, "/api/v1/workflows", operator, "POST", workflow)[0] == 201
+
+    def start(run_id):
+        return request(port, "/api/v1/runs", operator, "POST", {
+            "workflow_id": "capacity", "run_id": run_id,
+        })
+
+    assert start("capacity-first")[0] == 201
+    accepted = ["capacity-first"]
+    try:
+        assert fixture.capacity_started.wait(timeout=5)
+        candidates = [f"capacity-{i}" for i in range(16)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(start, candidates))
+        rejected = []
+        for run_id, (status, body) in zip(candidates, responses):
+            if status == 201:
+                accepted.append(run_id)
+            else:
+                assert status == 503 and json.loads(body) == {"error": "run_capacity_exceeded"}, (status, body)
+                assert request(port, f"/api/v1/runs/{run_id}", operator)[0] == 404
+                rejected.append(run_id)
+        assert len(accepted) == 16 and len(rejected) == 1
+        assert start(accepted[0])[0] == 409
+    finally:
+        fixture.release_capacity.set()
+
+    def state(run_id):
+        status, body = request(port, f"/api/v1/runs/{run_id}", operator)
+        assert status == 200, (run_id, status, body)
+        return json.loads(body)["state"]
+
+    wait_for(lambda: all(state(run_id) == "succeeded" for run_id in accepted), bool)
+    assert start(rejected[0])[0] == 201
+    wait_for(lambda: state(rejected[0]), lambda value: value == "succeeded")
+
+
 def main(orchestra_binary, sigix_binary, argus_binary):
     with TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         work = Path(directory)
@@ -299,6 +350,8 @@ def main(orchestra_binary, sigix_binary, argus_binary):
         rune.release_session = threading.Event()
         rune.step_started = threading.Event()
         rune.release_step = threading.Event()
+        rune.capacity_started = threading.Event()
+        rune.release_capacity = threading.Event()
         thread = threading.Thread(target=rune.serve_forever, daemon=True)
         thread.start()
         stack.callback(rune.shutdown)
@@ -322,6 +375,7 @@ def main(orchestra_binary, sigix_binary, argus_binary):
         stack.enter_context(service(sigix_binary, [f"[--config={config}]"], work))
         wait_for(lambda: request(proxy, "/"), lambda response: response[0] == 401)
         exercise(proxy, orchestra, argus, rune)
+        exercise_capacity(orchestra, rune)
 
 
 if __name__ == "__main__":
