@@ -1,0 +1,34 @@
+module stage4_argus_test_server
+  targets server
+  trust none
+
+use argus_receive.default_config;
+use argus_receive.listen_on;
+use argus_receive.open_hub;
+use argus_receive.serve;
+use argus_receive.share_hub;
+use argus_receive.with_listen;
+
+pub fn main() -> Int
+  intent "Run the pinned Argus collector and query API for the loopback integration test."
+  requires none
+  ensures none
+  effects clock, env, fs, net.server, task
+{
+  let path = env.get(&"ORCHESTRA_ARGUS_DB").unwrap_or("");
+  let port = env.get(&"ORCHESTRA_ARGUS_PORT").unwrap_or("").parse_int().unwrap_or(0);
+  let config = with_listen(default_config(path), "127.0.0.1", port);
+  match listen_on(&config) {
+    Ok(listener) => {
+      match open_hub(config) {
+        Ok(hub) => {
+          let shared = share_hub(hub);
+          return serve(&listener, &shared);
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+  return 1;
+}

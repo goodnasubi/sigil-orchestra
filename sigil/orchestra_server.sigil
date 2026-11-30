@@ -1,0 +1,560 @@
+module orchestra_server
+  targets server
+  trust none
+
+use container.reconcile_state.disabled_health_check;
+use herald_client.connect;
+use herald_wire.Leased;
+use orchestra.Outcome;
+use orchestra.Target;
+use orchestra.valid_identifier;
+use orchestra_auth.AuthConfig;
+use orchestra_auth.Role;
+use orchestra_auth.decode_key;
+use orchestra_auth.new_auth_config;
+use orchestra_auth.role_entry;
+use orchestra_external.acknowledge_completion;
+use orchestra_external.completion_outcome;
+use orchestra_external.enqueue_step;
+use orchestra_external.invoke_summon;
+use orchestra_external.receive_completion;
+use orchestra_persistence.open_orchestra_store;
+use orchestra_portal.OrchestraPortal;
+use orchestra_portal.Work;
+use orchestra_portal.acknowledge_batch;
+use orchestra_portal.execute_process;
+use orchestra_portal.finish_work;
+use orchestra_portal.handle_orchestra_http;
+use orchestra_portal.has_live_run;
+use orchestra_portal.new_orchestra_portal;
+use orchestra_portal.next_work;
+use orchestra_portal.recover_runs;
+use orchestra_portal.report_worker_error;
+use orchestra_portal.supervise_components;
+use orchestra_portal.telemetry_batch;
+use orchestra_process.new_process_manager;
+use orchestra_process.register_component;
+use orchestra_telemetry.decimal_text;
+use orchestra_telemetry.new_telemetry;
+use orchestra_upstream.exchange_upstream;
+use orchestra_upstream.request_upstream;
+use sigix.headers.hdr;
+
+struct WorkerConfig {
+  argus_port: Int,
+  summon_port: Int,
+  summon_token: String,
+  herald_port: Int,
+  reply_queue: String,
+  http_port: Int,
+}
+
+struct Worker {
+  shared: SyncShared<Lock<OrchestraPortal>>,
+  config: WorkerConfig,
+}
+
+struct Connection {
+  shared: SyncShared<Lock<OrchestraPortal>>,
+  auth: SyncShared<AuthConfig>,
+  rune_port: Int,
+  argus_port: Int,
+  conn: HttpConn,
+}
+
+fn now_ms() -> Int
+  intent "Return Unix time in milliseconds for persisted and Argus timestamps."
+  requires none
+  ensures none
+  effects clock
+{
+  return clock.unix_seconds().unwrap_or(0) * 1000;
+}
+
+fn argus_received(reply: &HttpResponse) -> Bool
+  intent "Acknowledge only successful Argus storage responses, allowing deduplicated samples."
+  requires none
+  ensures none
+  effects none
+{
+  if reply.status() != 200 {
+    return false;
+  }
+  let document = json.parse(&reply.body()).ok();
+  match document {
+    Some(value) => {
+      let nodes = value.nodes();
+      match nodes.get(value.root()) {
+        Some(JsonNode.Object(fields)) => {
+          let mut i = 0;
+          while i < fields.len() {
+            match fields.get(i) {
+              Some(field) => {
+                if field.name() == "reasons" {
+                  match nodes.get(field.index()) {
+                    Some(JsonNode.Array(values)) => {
+                      return values.is_empty();
+                    }
+                    _ => {}
+                  }
+                }
+              }
+              None => {}
+            }
+            i = i + 1;
+          }
+        }
+        _ => {}
+      }
+    }
+    None => {}
+  }
+  return false;
+}
+
+fn emit(shared: &SyncShared<Lock<OrchestraPortal>>, port: Int)
+  intent "Send telemetry on a dedicated task without holding the portal during network I/O."
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let lock = shared.borrow();
+  let mut batch = None;
+  match lock.acquire() {
+    Ok(guard) => {
+      batch = Some(telemetry_batch(guard.get(), now_ms()));
+    }
+    Err(_) => {}
+  }
+  match batch {
+    Some(pending) => {
+      let response = request_upstream(port, &"POST", &"/ingest", &None, &pending.wire);
+      match response {
+        Some(reply) => {
+          if argus_received(&reply) {
+            match lock.acquire() {
+              Ok(guard) => {
+                let mut held = guard;
+                acknowledge_batch(held.get_mut(), &pending);
+              }
+              Err(_) => {}
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+}
+
+fn supervise(shared: &SyncShared<Lock<OrchestraPortal>>)
+  intent "Keep component reconciliation independent of external workflow steps."
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let lock = shared.borrow();
+  match lock.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      supervise_components(held.get_mut(), now_ms());
+    }
+    Err(_) => {}
+  }
+}
+
+fn poll(shared: &SyncShared<Lock<OrchestraPortal>>) -> Option<Work>
+  intent "Poll a durable run for its next step."
+  requires none
+  ensures none
+  effects clock, fs, task.share, task.suspend
+{
+  let lock = shared.borrow();
+  match lock.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let portal = held.get_mut();
+      let now = now_ms();
+      match next_work(&mut portal, now) {
+        Ok(work) => {
+          return work;
+        }
+        Err(_) => {
+          report_worker_error(&mut portal, now, &"worker_poll_failed");
+        }
+      }
+    }
+    Err(_) => {}
+  }
+  return None;
+}
+
+fn run_is_live(shared: &SyncShared<Lock<OrchestraPortal>>, id: &String) -> Bool
+  intent "Check cancellation between worker operations."
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let lock = shared.borrow();
+  match lock.acquire() {
+    Ok(guard) => {
+      return has_live_run(guard.get(), &id);
+    }
+    Err(_) => {}
+  }
+  return false;
+}
+
+fn submit_queue(config: &WorkerConfig, work: &Work) -> Bool
+  intent "Submit one attempt to Herald with its deterministic correlation ID."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match connect(&"127.0.0.1", config.herald_port, 1000) {
+    Ok(client) => {
+      let mut queue = client;
+      return enqueue_step(&mut queue, &work.dispatch, &config.reply_queue, &work.input).is_ok();
+    }
+    Err(_) => {}
+  }
+  return false;
+}
+
+fn read_queue(config: &WorkerConfig) -> Option<Leased>
+  intent "Lease a completion from the dedicated reply queue."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match connect(&"127.0.0.1", config.herald_port, 1000) {
+    Ok(client) => {
+      let mut queue = client;
+      return receive_completion(&mut queue, &config.reply_queue).unwrap_or(None);
+    }
+    Err(_) => {}
+  }
+  return None;
+}
+
+fn ack_queue(config: &WorkerConfig, delivery: &Leased)
+  intent "Acknowledge the event after the relevant transition is committed."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  match connect(&"127.0.0.1", config.herald_port, 1000) {
+    Ok(client) => {
+      let mut queue = client;
+      let _ = acknowledge_completion(&mut queue, &config.reply_queue, &delivery);
+    }
+    Err(_) => {}
+  }
+}
+
+fn commit_outcome(shared: &SyncShared<Lock<OrchestraPortal>>, work: &Work, outcome: Outcome) -> Bool
+  intent "Persist an outcome at the current time while holding the portal lock."
+  requires none
+  ensures none
+  effects clock, fs, task.share, task.suspend
+{
+  let lock = shared.borrow();
+  match lock.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      let portal = held.get_mut();
+      let now = now_ms();
+      match finish_work(&mut portal, &work, outcome, now) {
+        Ok(_) => {
+          return true;
+        }
+        Err(_) => {
+          report_worker_error(&mut portal, now, &"worker_commit_failed");
+        }
+      }
+    }
+    Err(_) => {}
+  }
+  return false;
+}
+
+fn queue_work(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig, work: &Work)
+  intent "Wait for the matching queue completion until the attempt times out or is cancelled."
+  requires none
+  ensures none
+  effects clock, fs, net.client, task
+{
+  if !submit_queue(&config, &work) {
+    let _ = commit_outcome(&shared, &work, Outcome.TransientFailure);
+    return;
+  }
+  let timeout_ns = work.dispatch.definition().attempt_timeout_ms() * 1000000;
+  let start = work.started_ns.clone().unwrap_or(0);
+  while work.started_ns.is_some() && clock.monotonic_nanos().map(|now| now - start).unwrap_or(timeout_ns) < timeout_ns && run_is_live(&shared, &work.run_id) {
+    match read_queue(&config) {
+      Some(delivery) => {
+        match completion_outcome(&delivery, &work.dispatch) {
+          Ok(Some(outcome)) => {
+            if commit_outcome(&shared, &work, outcome) {
+              ack_queue(&config, &delivery);
+            }
+            return;
+          }
+          Ok(None) => {
+            // The reply queue belongs to this service and this worker has at most one active lease target.
+            ack_queue(&config, &delivery);
+          }
+          Err(_) => {
+            if commit_outcome(&shared, &work, Outcome.PermanentFailure) {
+              ack_queue(&config, &delivery);
+            }
+            return;
+          }
+        }
+      }
+      None => {}
+    }
+    task.sleep(100);
+  }
+  let _ = commit_outcome(&shared, &work, Outcome.TransientFailure);
+}
+
+fn send_json(port: Int, path: &String, body: &Bytes, request_id: &String, token: &String, timeout_ms: Int) -> Option<HttpResponse>
+  intent "Submit a JSON step with its correlation identifier and optional service credential."
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let mut headers = List.new();
+  headers.push(hdr(&"Content-Type", &"application/json".as_bytes()));
+  headers.push(hdr(&"X-Request-ID", &request_id.as_bytes()));
+  if token != "" {
+    let mut bearer = "Bearer ".as_bytes();
+    bearer.extend(&token.as_bytes());
+    headers.push(hdr(&"Authorization", &bearer));
+  }
+  return exchange_upstream(port, &"POST", &path, &headers, &body, timeout_ms);
+}
+
+fn http_work(config: &WorkerConfig, work: &Work, url: &String) -> Outcome
+  intent "Dispatch HTTP only to the separately configured loopback origin."
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let mut origin = "http://127.0.0.1:".as_bytes();
+  origin.extend(&decimal_text(config.http_port).as_bytes());
+  let bytes = url.as_bytes();
+  let port_end = origin.byte_len();
+  if config.http_port == 0 || bytes.slice(0, port_end).unwrap_or(Bytes.new()) != origin || bytes.get(port_end).unwrap_or(0) != 47 {
+    return Outcome.PermanentFailure;
+  }
+  let path = bytes.slice(port_end, bytes.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+  match send_json(config.http_port, &path, &work.input, &work.dispatch.step_run_id(), &"", work.dispatch.definition().attempt_timeout_ms()) {
+    Some(response) => {
+      let status = response.status();
+      if status >= 200 && status < 300 {
+        return Outcome.Success(response.body());
+      }
+      if status != 408 && status != 429 && status < 500 {
+        return Outcome.PermanentFailure;
+      }
+    }
+    None => {}
+  }
+  return Outcome.TransientFailure;
+}
+
+fn execute(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig, work: &Work)
+  intent "Delegate a step to the configured service or local process manager."
+  requires none
+  ensures none
+  effects clock, fs, net.client, task
+{
+  if !run_is_live(&shared, &work.run_id) {
+    return;
+  }
+  let timeout_ms = work.dispatch.definition().attempt_timeout_ms();
+  let outcome = match work.dispatch.definition().execution_target() {
+    Target.Process(name, operation) => process_work(&shared, &name, &operation),
+    Target.Summon(_) => invoke_summon(&work.dispatch, &work.input, |path, body, id| send_json(config.summon_port, &path, &body, &id, &config.summon_token, timeout_ms)),
+    Target.Http(url) => http_work(&config, &work, &url),
+    Target.Queue(_) => Outcome.TransientFailure,
+  };
+  match work.dispatch.definition().execution_target() {
+    Target.Queue(_) => {
+      queue_work(&shared, &config, &work);
+    }
+    _ => {
+      let _ = commit_outcome(&shared, &work, outcome);
+    }
+  }
+}
+
+fn process_work(shared: &SyncShared<Lock<OrchestraPortal>>, name: &String, operation: &String) -> Outcome
+  intent "Serialize local process control with HTTP operations."
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let lock = shared.borrow();
+  match lock.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      return execute_process(held.get_mut(), &name, &operation, now_ms());
+    }
+    Err(_) => {}
+  }
+  return Outcome.TransientFailure;
+}
+
+fn run_worker(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig)
+  intent "Drive workflows, keeping upstream step I/O outside the portal lock."
+  requires none
+  ensures none
+  effects clock, fs, net.client, task
+{
+  while true {
+    match poll(&shared) {
+      Some(work) => {
+        execute(&shared, &config, &work);
+      }
+      None => {}
+    }
+    task.sleep(100);
+  }
+}
+
+fn serve(portal: OrchestraPortal, listener: &TcpListener, config: WorkerConfig, auth_config: AuthConfig, rune_port: Int) -> Int
+  intent "Accept private HTTP traffic behind sigix and run the workflow and telemetry workers."
+  requires none
+  ensures none
+  effects clock, fs, net, task
+{
+  let shared = SyncShared.new(Lock.new(portal));
+  let auth = SyncShared.new(auth_config);
+  return task.roots(35, |group| {
+    let worker = group.reserve();
+    worker.start(Worker { shared: shared.clone(), config: config.clone() }, |data| {
+      run_worker(&data.shared, &data.config);
+    }, |data| {});
+    let supervisor = group.reserve();
+    supervisor.start(shared.clone(), |shared_portal| {
+      while true {
+        supervise(&shared_portal);
+        task.sleep(100);
+      }
+    }, |shared_portal| {});
+    let emitter = group.reserve();
+    emitter.start(Worker { shared: shared.clone(), config: config.clone() }, |data| {
+      while true {
+        emit(&data.shared, data.config.argus_port);
+        task.sleep(5000);
+      }
+    }, |data| {});
+    while true {
+      let slot = group.reserve();
+      match listener.accept() {
+        Ok(stream) => {
+          slot.start(Connection { shared: shared.clone(), auth: auth.clone(), rune_port: rune_port, argus_port: config.argus_port, conn: http.conn(stream) }, |data| {
+            http.serve_conn(&data.conn, &http.default_limits().with_body(524288), |request| handle_orchestra_http(data.shared.borrow(), data.auth.borrow(), &request, now_ms(), data.rune_port, data.argus_port));
+          }, |data| {
+            http.abort_conn(data.conn, &http.default_limits().with_body(524288));
+          });
+        }
+        Err(_) => {
+          task.sleep(10);
+        }
+      }
+    }
+    return 0;
+  });
+}
+
+fn env_port(name: &String, default: Int) -> Int
+  intent "Load a local service port from the environment."
+  requires none
+  ensures none
+  effects env
+{
+  return env.get(&name).unwrap_or("").parse_int().unwrap_or(default);
+}
+
+pub fn main(args: List<String>) -> Int
+  intent "Start Orchestra on loopback with the persisted store, explicit roles and provisioned components."
+  requires none
+  ensures none
+  effects clock, env, fs, net, task
+{
+  let db_path = args.get(0).map(|value| value.clone()).unwrap_or("");
+  if db_path == "" {
+    return 2;
+  }
+  let encoded_key = env.get(&"ORCHESTRA_BEARER_KEY_HEX").unwrap_or("");
+  let key = decode_key(&encoded_key.as_bytes()).unwrap_or(Secret.from_bytes(Bytes.new()));
+  if key.byte_len() != 32 {
+    return 2;
+  }
+  let mut roles = List.new();
+  let mut pm = new_process_manager();
+  let mut i = 1;
+  while i + 2 < args.len() {
+    let kind = args.get(i).map(|value| value.clone()).unwrap_or("");
+    let name = args.get(i + 1).map(|value| value.clone()).unwrap_or("");
+    let value = args.get(i + 2).map(|text| text.clone()).unwrap_or("");
+    if kind == "--role" && (value == "viewer" || value == "operator") && valid_identifier(&name) {
+      let role = match value == "operator" {
+        true => Role.Operator,
+        false => Role.Viewer,
+      };
+      roles.push(role_entry(name, role));
+    } else if kind == "--component" && valid_identifier(&name) {
+      if register_component(&mut pm, name, value, "on_failure", 3, 1000, disabled_health_check()).is_err() {
+        return 2;
+      }
+    } else {
+      return 2;
+    }
+    i = i + 3;
+  }
+  if i != args.len() || roles.is_empty() {
+    return 2;
+  }
+  let port = env_port(&"ORCHESTRA_PORT", 7480);
+  let argus_port = env_port(&"ORCHESTRA_ARGUS_PORT", 7490);
+  let rune_port = env_port(&"ORCHESTRA_RUNE_PORT", 7470);
+  let summon_port = env_port(&"ORCHESTRA_SUMMON_PORT", 7460);
+  let herald_port = env_port(&"ORCHESTRA_HERALD_PORT", 7450);
+  let http_port = env_port(&"ORCHESTRA_HTTP_STEP_PORT", 0);
+  let reply_queue = env.get(&"ORCHESTRA_HERALD_REPLY_QUEUE").unwrap_or("orchestra-completions");
+  let summon_token = env.get(&"ORCHESTRA_SUMMON_BEARER").unwrap_or("");
+  if herald_port < 1 || herald_port > 65535 || http_port < 0 || http_port > 65535 {
+    return 2;
+  }
+  if port < 1 || port > 65535 || argus_port < 1 || argus_port > 65535 || rune_port < 1 || rune_port > 65535 || summon_port < 1 || summon_port > 65535 {
+    return 2;
+  }
+  // sigil-db persists this 16-byte database identifier in its headers for format validation.
+  match open_orchestra_store(db_path, "orchestra-store!".as_bytes()) {
+    Ok(store) => {
+      match new_telemetry(128, 262144) {
+        Some(telemetry) => {
+          let mut portal = new_orchestra_portal(store, pm, telemetry);
+          if recover_runs(&mut portal, now_ms()).is_err() {
+            return 3;
+          }
+          match net.listen(&"127.0.0.1", port, 128) {
+            Ok(listener) => {
+              return serve(portal, &listener, WorkerConfig { argus_port: argus_port, summon_port: summon_port, summon_token: summon_token, herald_port: herald_port, reply_queue: reply_queue, http_port: http_port }, new_auth_config(key, roles), rune_port);
+            }
+            Err(_) => {}
+          }
+        }
+        None => {}
+      }
+    }
+    Err(_) => {}
+  }
+  return 3;
+}

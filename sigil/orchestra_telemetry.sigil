@@ -1,0 +1,718 @@
+module orchestra_telemetry
+  targets server
+  trust none
+
+use argus_observe.Label;
+use argus_observe.Level;
+use argus_observe.Metric;
+use argus_observe.MetricKind;
+use argus_observe.label;
+use argus_observe.log_context;
+use argus_observe.log_line;
+use argus_observe.metric;
+use summon_core.json_escape_str;
+
+// ADR 0072 決定 5: sigil-argus-observe 適合の構造化ログ・メトリクスの送出。
+//
+// - `component` は常に `sigil-orchestra`。ログは NDJSON 1 行 1 レコード、行は最大 64 KiB（Argus の
+//   `log_line` がメッセージを切り詰め、`truncated: true` を付ける）。
+// - 送信は要求処理・ワークフロー実行をブロックしない: `emit_log` はメモリ上の有界な待ち行列に積むだけで
+//   I/O をしない。待ち行列が満杯（行数または合計バイトの上限）なら記録を捨てて数える。
+// - 欠落は集計して、送信が回復した（次の `flush` が成功した）ときに `telemetry_dropped` の警告 1 行として
+//   報告する。報告が相手に届くまで（送信が失敗する間）は集計を保持する。
+// - メトリクスのラベルは有限集合（状態名・対象の種別・登録済み部品名）に限る。`run_id` のような
+//   高カーディナリティの値は載せない。
+// - ログに載せるのは固定の事象コードと識別子（ワークフロー ID・部品名）・数値だけ。秘密・本文・
+//   トークン・クッキー・個人情報は引数として受け取る口自体を持たない。
+
+pub struct Field {
+  key: String,
+  value: String,
+}
+
+pub struct ComponentMetrics {
+  part: String,
+  health: Metric,
+  restarts: Metric,
+  last_restarts: Int,
+}
+
+pub struct WorkflowMetrics {
+  name: String,
+  succeeded: Metric,
+  failed: Metric,
+  cancelled: Metric,
+}
+
+pub struct Metrics {
+  workflows: List<WorkflowMetrics>,
+  other_workflows: WorkflowMetrics,
+  workflow_duration: Metric,
+  step_summon: Metric,
+  step_queue: Metric,
+  step_http: Metric,
+  step_process: Metric,
+  active_runs: Metric,
+  heartbeat: Metric,
+  dropped_total: Metric,
+  parts: List<ComponentMetrics>,
+}
+
+pub struct Telemetry {
+  component: String,
+  max_lines: Int,
+  max_bytes: Int,
+  lines: List<Bytes>,
+  queued_bytes: Int,
+  dropped_pending: Int,
+  dropped_all: Int,
+  metrics: Metrics,
+}
+
+pub fn max_components() -> Int
+  intent "Return the cap on distinct component names in the metric labels."
+  requires none
+  ensures none
+  effects none
+{
+  return 64;
+}
+
+pub fn field(key: String, value: String) -> Field
+  intent "Build one string field of a log record."
+  requires none
+  ensures none
+  effects none
+{
+  return Field { key: key, value: value };
+}
+
+fn seconds_buckets() -> List<Float>
+  intent "Return the fixed histogram bounds in seconds."
+  requires none
+  ensures none
+  effects none
+{
+  let mut bounds = List.new();
+  bounds.push(0.01);
+  bounds.push(0.1);
+  bounds.push(1.0);
+  bounds.push(10.0);
+  bounds.push(60.0);
+  bounds.push(600.0);
+  return bounds;
+}
+
+fn one_label(key: &String, value: &String) -> List<Label>
+  intent "Build a one-element label list."
+  requires none
+  ensures none
+  effects none
+{
+  let mut labels = List.new();
+  labels.push(label(key.clone(), value.clone()));
+  return labels;
+}
+
+fn make_metric(component: &String, name: &String, kind: MetricKind, labels: &List<Label>) -> Option<Metric>
+  intent "Create a metric; the names and labels are fixed here so a failure means a bug and yields None."
+  requires none
+  ensures none
+  effects none
+{
+  return metric(&component, &name, kind, &labels).ok();
+}
+
+fn run_labels(workflow: &String, status: &String) -> List<Label>
+  intent "Label only by the bounded workflow series and terminal state."
+  requires none
+  ensures none
+  effects none
+{
+  let mut labels = one_label(&"workflow", &workflow);
+  labels.push(label("status", status.clone()));
+  return labels;
+}
+
+fn workflow_metrics(component: &String, workflow: &String) -> Option<WorkflowMetrics>
+  intent "Make three terminal counters for a single workflow series."
+  requires none
+  ensures none
+  effects none
+{
+  let succeeded = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &run_labels(&workflow, &"succeeded"))?;
+  let failed = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &run_labels(&workflow, &"failed"))?;
+  let cancelled = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &run_labels(&workflow, &"cancelled"))?;
+  return Some(WorkflowMetrics { name: workflow.clone(), succeeded: succeeded, failed: failed, cancelled: cancelled });
+}
+
+fn build_metrics(component: &String) -> Option<Metrics>
+  intent "Create every fixed metric of the component with its finite label values."
+  requires none
+  ensures none
+  effects none
+{
+  let no_labels = List.new();
+  let target = "target";
+  let duration = make_metric(&component, &"orchestra_workflow_duration_seconds", MetricKind.Histogram(seconds_buckets()), &no_labels)?;
+  let summon_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"summon"))?;
+  let queue_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"queue"))?;
+  let http_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"http"))?;
+  let process_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"process"))?;
+  let active = make_metric(&component, &"orchestra_active_runs", MetricKind.Gauge, &no_labels)?;
+  let mut heartbeat = make_metric(&component, &"heartbeat_ping", MetricKind.Gauge, &no_labels)?;
+  let _ = heartbeat.record(1.0);
+  let dropped = make_metric(&component, &"orchestra_telemetry_dropped_total", MetricKind.Counter, &no_labels)?;
+  return Some(Metrics { workflows: List.new(), other_workflows: workflow_metrics(&component, &"_other")?, workflow_duration: duration, step_summon: summon_metric, step_queue: queue_metric, step_http: http_metric, step_process: process_metric, active_runs: active, heartbeat: heartbeat, dropped_total: dropped, parts: List.new() });
+}
+
+pub fn new_telemetry(max_lines: Int, max_bytes: Int) -> Option<Telemetry>
+  intent "Create the emitter for the sigil-orchestra component with a bounded queue (lines and bytes)."
+  requires none
+  ensures none
+  effects none
+{
+  if max_lines < 1 || max_bytes < 65537 {
+    return None;
+  }
+  let component = "sigil-orchestra";
+  let metrics = build_metrics(&component)?;
+  return Some(Telemetry { component: component, max_lines: max_lines, max_bytes: max_bytes, lines: List.new(), queued_bytes: 0, dropped_pending: 0, dropped_all: 0, metrics: metrics });
+}
+
+fn two(n: Int) -> Bytes
+  intent "Format a non-negative number below 100 with two digits."
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.push(48 + n / 10 % 10);
+  out.push(48 + n % 10);
+  return out;
+}
+
+fn digits(n: Int, width: Int) -> Bytes
+  intent "Format a non-negative number with at least the given number of digits."
+  requires none
+  ensures none
+  effects none
+{
+  let mut rev = Bytes.new();
+  let mut v = n;
+  while v > 0 {
+    rev.push(48 + v % 10);
+    v = v / 10;
+  }
+  while rev.byte_len() < width {
+    rev.push(48);
+  }
+  let mut out = Bytes.new();
+  let mut i = rev.byte_len() - 1;
+  while i >= 0 {
+    out.push(rev.get(i).unwrap_or(48));
+    i = i - 1;
+  }
+  return out;
+}
+
+pub fn format_timestamp(ms: Int) -> String
+  intent "Format Unix milliseconds as the Argus UTC timestamp YYYY-MM-DDTHH:MM:SS.mmmZ."
+  requires none
+  ensures none
+  effects none
+{
+  let mut total = ms;
+  if total < 0 {
+    total = 0;
+  }
+  let days = total / 86400000;
+  let rest = total % 86400000;
+  let z = days + 719468;
+  let era = z / 146097;
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let mut year = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let day = doy - (153 * mp + 2) / 5 + 1;
+  let mut month = mp + 3;
+  if mp >= 10 {
+    month = mp - 9;
+  }
+  if month <= 2 {
+    year = year + 1;
+  }
+  let mut out = digits(year, 4);
+  out.push(45);
+  out.extend(&two(month));
+  out.push(45);
+  out.extend(&two(day));
+  out.push(84);
+  out.extend(&two(rest / 3600000));
+  out.push(58);
+  out.extend(&two(rest / 60000 % 60));
+  out.push(58);
+  out.extend(&two(rest / 1000 % 60));
+  out.push(46);
+  out.extend(&digits(rest % 1000, 3));
+  out.push(90);
+  return out.to_string_utf8().unwrap_or("1970-01-01T00:00:00.000Z");
+}
+
+fn clip(text: &String, max: Int) -> String
+  intent "Cut a field value to at most max bytes at a character boundary."
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = text.as_bytes();
+  if bytes.byte_len() <= max {
+    return text.clone();
+  }
+  let mut end = max;
+  while end > 0 && (bytes.get(end).unwrap_or(0) & 192) == 128 {
+    end = end - 1;
+  }
+  return bytes.slice(0, end).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
+}
+
+fn fields_json(fields: &List<Field>) -> Option<JsonValue>
+  intent "Encode at most eight string fields as a JSON object; None if there are none or the result is invalid."
+  requires none
+  ensures none
+  effects none
+{
+  if fields.len() == 0 {
+    return None;
+  }
+  let mut out = "{".as_bytes();
+  let mut i = 0;
+  while i < fields.len() && i < 8 {
+    match fields.get(i) {
+      Some(entry) => {
+        if i > 0 {
+          out.push(44);
+        }
+        out.push(34);
+        out.extend(&json_escape_str(&clip(&entry.key, 64)));
+        out.extend(&"\":\"".as_bytes());
+        out.extend(&json_escape_str(&clip(&entry.value, 512)));
+        out.push(34);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.push(125);
+  return json.parse(&out).ok();
+}
+
+fn level_name(level: &Level) -> String
+  intent "Return a fixed level name."
+  requires none
+  ensures none
+  effects none
+{
+  return match level {
+    Level.Debug => "debug",
+    Level.Info => "info",
+    Level.Warn => "warn",
+    Level.Error => "error",
+    Level.Fatal => "fatal",
+  };
+}
+
+fn encode_line(component: &String, ts: &String, level: Level, msg: &String, fields: &List<Field>) -> Option<Bytes>
+  intent "Encode one NDJSON log line; a field set that does not fit is dropped before the whole record is."
+  requires none
+  ensures none
+  effects none
+{
+  let with_fields = log_context(None, None, None, None, fields_json(&fields));
+  match log_line(&ts, &component, level.clone(), &msg, &with_fields) {
+    Ok(line) => {
+      return Some(line.ndjson());
+    }
+    Err(_) => {}
+  }
+  let bare = log_context(None, None, None, None, None);
+  return match log_line(&ts, &component, level, &msg, &bare) {
+    Ok(line) => Some(line.ndjson()),
+    Err(_) => None,
+  };
+}
+
+fn note_dropped(t: &mut Telemetry, count: Int)
+  intent "Count lost records for the recovery report and the dropped metric."
+  requires none
+  ensures none
+  effects none
+{
+  t.dropped_pending = t.dropped_pending + count;
+  t.dropped_all = t.dropped_all + count;
+  let _ = t.metrics.dropped_total.record(to_float(count));
+}
+
+pub fn emit_log(t: &mut Telemetry, now_ms: Int, level: Level, msg: &String, fields: &List<Field>) -> Bool
+  intent "Queue one log record without blocking or I/O. Returns false if it was dropped because the queue is full."
+  requires none
+  ensures none
+  effects none
+{
+  let ts = format_timestamp(now_ms);
+  let component = t.component.clone();
+  match encode_line(&component, &ts, level, &msg, &fields) {
+    Some(bytes) => {
+      if t.lines.len() >= t.max_lines || t.queued_bytes + bytes.byte_len() > t.max_bytes {
+        note_dropped(&mut t, 1);
+        return false;
+      }
+      t.queued_bytes = t.queued_bytes + bytes.byte_len();
+      t.lines.push(bytes);
+      return true;
+    }
+    None => {
+      note_dropped(&mut t, 1);
+      return false;
+    }
+  }
+}
+
+pub fn pending_lines(t: &Telemetry) -> Int
+  intent "Return the number of queued log lines."
+  requires none
+  ensures none
+  effects none
+{
+  return t.lines.len();
+}
+
+pub fn pending_dropped(t: &Telemetry) -> Int
+  intent "Return the number of records lost since the last reported recovery."
+  requires none
+  ensures none
+  effects none
+{
+  return t.dropped_pending;
+}
+
+pub fn dropped_total(t: &Telemetry) -> Int
+  intent "Return the number of records lost since start."
+  requires none
+  ensures none
+  effects none
+{
+  return t.dropped_all;
+}
+
+fn append_metric_lines(batch: &mut Bytes, m: &Metric, ts: &String)
+  intent "Append the NDJSON samples of one metric."
+  requires none
+  ensures none
+  effects none
+{
+  match m.snapshot(&ts) {
+    Ok(lines) => {
+      let mut i = 0;
+      while i < lines.len() {
+        match lines.get(i) {
+          Some(line) => {
+            batch.extend(&line.ndjson());
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    Err(_) => {}
+  }
+}
+
+fn append_workflow_metrics(batch: &mut Bytes, m: &WorkflowMetrics, ts: &String)
+  intent "Append the three terminal counters of one workflow."
+  requires none
+  ensures none
+  effects none
+{
+  append_metric_lines(&mut batch, &m.succeeded, &ts);
+  append_metric_lines(&mut batch, &m.failed, &ts);
+  append_metric_lines(&mut batch, &m.cancelled, &ts);
+}
+
+pub fn build_batch(t: &Telemetry, now_ms: Int) -> Bytes
+  intent "Build the NDJSON batch: the drop report (if any), the queued log lines and the current metric samples."
+  requires none
+  ensures none
+  effects none
+{
+  let ts = format_timestamp(now_ms);
+  let mut batch = Bytes.new();
+  if t.dropped_pending > 0 {
+    let mut fields = List.new();
+    fields.push(field("dropped", decimal_text(t.dropped_pending)));
+    match encode_line(&t.component, &ts, Level.Warn, &"telemetry_dropped", &fields) {
+      Some(bytes) => {
+        batch.extend(&bytes);
+      }
+      None => {}
+    }
+  }
+  let mut i = 0;
+  while i < t.lines.len() {
+    match t.lines.get(i) {
+      Some(line) => {
+        batch.extend(&line);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  append_workflow_metrics(&mut batch, &t.metrics.other_workflows, &ts);
+  let mut workflow = 0;
+  while workflow < t.metrics.workflows.len() {
+    match t.metrics.workflows.get(workflow) {
+      Some(series) => {
+        append_workflow_metrics(&mut batch, &series, &ts);
+      }
+      None => {}
+    }
+    workflow = workflow + 1;
+  }
+  append_metric_lines(&mut batch, &t.metrics.workflow_duration, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_summon, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_queue, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_http, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_process, &ts);
+  append_metric_lines(&mut batch, &t.metrics.active_runs, &ts);
+  append_metric_lines(&mut batch, &t.metrics.heartbeat, &ts);
+  append_metric_lines(&mut batch, &t.metrics.dropped_total, &ts);
+  let mut j = 0;
+  while j < t.metrics.parts.len() {
+    match t.metrics.parts.get(j) {
+      Some(part) => {
+        append_metric_lines(&mut batch, &part.health, &ts);
+        append_metric_lines(&mut batch, &part.restarts, &ts);
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  return batch;
+}
+
+pub struct TelemetryBatch {
+  wire: Bytes,
+  lines: Int,
+  dropped: Int,
+}
+
+pub fn snapshot(t: &Telemetry, now_ms: Int) -> TelemetryBatch
+  intent "Snapshot the queue so the sender can release its lock during network I/O."
+  requires none
+  ensures none
+  effects none
+{
+  return TelemetryBatch { wire: build_batch(&t, now_ms), lines: t.lines.len(), dropped: t.dropped_pending };
+}
+
+pub fn acknowledge(t: &mut Telemetry, batch: &TelemetryBatch)
+  intent "Remove only acknowledged records and drops, preserving concurrent arrivals. The sender owns the single in-flight batch."
+  requires none
+  ensures none
+  effects none
+{
+  let mut remaining = List.new();
+  let mut bytes = 0;
+  let mut i = batch.lines;
+  while i < t.lines.len() {
+    match t.lines.get(i) {
+      Some(line) => {
+        bytes = bytes + line.byte_len();
+        remaining.push(line.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  t.lines = remaining;
+  t.queued_bytes = bytes;
+  t.dropped_pending = t.dropped_pending - batch.dropped;
+}
+
+pub fn flush(t: &mut Telemetry, now_ms: Int, sink: fn(&Bytes) -> Bool) -> Bool
+  intent "Send the batch to the Argus intake through the sink. On success the queue is emptied and the drop count is considered reported; on failure everything is kept for the next attempt."
+  requires none
+  ensures none
+  effects of(sink)
+{
+  let batch = snapshot(&t, now_ms);
+  if !sink(&batch.wire) {
+    return false;
+  }
+  acknowledge(&mut t, &batch);
+  return true;
+}
+
+pub fn decimal_text(n: Int) -> String
+  intent "Format a non-negative integer as decimal text."
+  requires none
+  ensures none
+  effects none
+{
+  return digits(n, 1).to_string_utf8().unwrap_or("0");
+}
+
+fn find_part(metrics: &Metrics, part: &String) -> Int
+  intent "Return the index of a component's metrics or -1."
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < metrics.parts.len() {
+    match metrics.parts.get(i) {
+      Some(entry) => {
+        if entry.part == part {
+          return i;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn record_run(metrics: &mut WorkflowMetrics, status: &String) -> Bool
+  intent "Record exactly one terminal outcome."
+  requires none
+  ensures none
+  effects none
+{
+  if status == "succeeded" {
+    return metrics.succeeded.record(1.0).is_ok();
+  }
+  if status == "failed" {
+    return metrics.failed.record(1.0).is_ok();
+  }
+  if status == "cancelled" {
+    return metrics.cancelled.record(1.0).is_ok();
+  }
+  return false;
+}
+
+pub fn observe_run_finished(t: &mut Telemetry, workflow: &String, status: &String, seconds: Float) -> Bool
+  intent "Increment a bounded workflow series and observe its overall runtime."
+  requires none
+  ensures none
+  effects none
+{
+  let _ = t.metrics.workflow_duration.record(seconds);
+  let mut i = 0;
+  while i < t.metrics.workflows.len() {
+    match t.metrics.workflows.get_mut(i) {
+      Some(series) => {
+        if series.name == workflow {
+          return record_run(&mut series, &status);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if t.metrics.workflows.len() < 32 {
+    match workflow_metrics(&t.component, &workflow) {
+      Some(metrics) => {
+        let mut series = metrics;
+        let recorded = record_run(&mut series, &status);
+        t.metrics.workflows.push(series);
+        return recorded;
+      }
+      None => {}
+    }
+  }
+  return record_run(&mut t.metrics.other_workflows, &status);
+}
+
+pub fn observe_step(t: &mut Telemetry, target: &String, seconds: Float) -> Bool
+  intent "Observe one step duration under its target kind (summon, queue, http or process)."
+  requires none
+  ensures none
+  effects none
+{
+  if target == "summon" {
+    let _ = t.metrics.step_summon.record(seconds);
+  } else if target == "queue" {
+    let _ = t.metrics.step_queue.record(seconds);
+  } else if target == "http" {
+    let _ = t.metrics.step_http.record(seconds);
+  } else if target == "process" {
+    let _ = t.metrics.step_process.record(seconds);
+  } else {
+    return false;
+  }
+  return true;
+}
+
+pub fn set_active_runs(t: &mut Telemetry, count: Int) -> Bool
+  intent "Set the number of runs currently being executed."
+  requires none
+  ensures none
+  effects none
+{
+  return t.metrics.active_runs.record(to_float(count)).is_ok();
+}
+
+pub fn set_component(t: &mut Telemetry, part: &String, healthy: Bool, restarts_total: Int) -> Bool
+  intent "Set one component's health gauge and bring its restart counter up to the given total. At most max_components distinct components are tracked."
+  requires none
+  ensures none
+  effects none
+{
+  let mut index = find_part(&t.metrics, &part);
+  if index < 0 {
+    if t.metrics.parts.len() >= max_components() {
+      return false;
+    }
+    let component = t.component.clone();
+    let labels = one_label(&"part", &part);
+    let mut restart_labels = labels.clone();
+    restart_labels.push(label("reason", "policy"));
+    let opt_h = make_metric(&component, &"orchestra_component_health", MetricKind.Gauge, &labels);
+    let opt_r = make_metric(&component, &"orchestra_component_restarts_total", MetricKind.Counter, &restart_labels);
+    match opt_h {
+      Some(h) => {
+        match opt_r {
+          Some(r) => {
+            t.metrics.parts.push(ComponentMetrics { part: part.clone(), health: h, restarts: r, last_restarts: 0 });
+            index = t.metrics.parts.len() - 1;
+          }
+          None => {
+            return false;
+          }
+        }
+      }
+      None => {
+        return false;
+      }
+    }
+  }
+  match t.metrics.parts.get_mut(index) {
+    Some(entry) => {
+      let mut value = 0.0;
+      if healthy {
+        value = 1.0;
+      }
+      let _ = entry.health.record(value);
+      if restarts_total > entry.last_restarts {
+        let _ = entry.restarts.record(to_float(restarts_total - entry.last_restarts));
+      }
+      entry.last_restarts = restarts_total;
+      return true;
+    }
+    None => {
+      return false;
+    }
+  }
+}
