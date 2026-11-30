@@ -1,0 +1,345 @@
+module stage3_test
+  targets server
+  trust none
+
+use container.reconcile_loop.inject_instance_state;
+use container.reconcile_state.disabled_health_check;
+use container.reconcile_state.new_health_check_spec;
+use container.reconciler.instance_id_for;
+use herald_client.connect;
+use herald_server.default_config;
+use herald_server.listen_on;
+use herald_server.open_hub;
+use herald_server.serve;
+use herald_server.share_hub;
+use herald_server.with_data_dir;
+use herald_server.with_listen;
+use herald_server.with_queue;
+use orchestra.Dispatch;
+use orchestra.Outcome;
+use orchestra.Run;
+use orchestra.parse_workflow;
+use orchestra_external.acknowledge_completion;
+use orchestra_external.completion_outcome;
+use orchestra_external.enqueue_step;
+use orchestra_external.invoke_summon;
+use orchestra_external.receive_completion;
+use orchestra_process.component_state;
+use orchestra_process.new_process_manager;
+use orchestra_process.register_component;
+use orchestra_process.restart_component;
+use orchestra_process.restart_count;
+use orchestra_process.run_supervision_loop;
+use orchestra_process.start_component;
+use orchestra_process.state_name;
+use orchestra_process.stop_component;
+use orchestra_process.supervise;
+use summon_core.int_to_bytes;
+use summon_entrance.PreparedInvocation;
+use summon_entrance.admin_http;
+use summon_entrance.invocation_http;
+use summon_entrance.new_entrance;
+use summon_execution.InvocationOutcome;
+use summon_execution.create_invocation_cleanup_target;
+use summon_execution.evaluate_invocation_cleanup;
+use summon_execution.evaluate_invocation_outcome;
+use summon_execution.new_execution_result;
+
+fn dispatch_for(target: &String, run_id: String) -> Result<Dispatch, Int>
+  intent "Create a genuine dispatch from a one-step workflow."
+  requires none
+  ensures none
+  effects none
+{
+  let mut definition = "{\"workflow_id\":\"demo\",\"steps\":[{\"step_id\":\"step\",\"target\":".as_bytes();
+  definition.extend(&target.as_bytes());
+  definition.extend(&"}]}".as_bytes());
+  let workflow = parse_workflow(&definition).map_err(|error| 1)?;
+  let mut run = Run.new_with_id(run_id, &workflow);
+  return run.poll(0).map_err(|error| 2)?.ok_or(3);
+}
+
+fn process_cases() -> Result<Int, Int>
+  intent "Check lifecycle, crash backoff, exhaustion, operator restart and normal stop across the container boundary."
+  requires none
+  ensures none
+  effects none
+{
+  let mut manager = new_process_manager();
+  let name = "echo";
+  let id = instance_id_for(&name, 0);
+  let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  register_component(&mut manager, name.clone(), digest.clone(), "on_failure", 1, 1000, disabled_health_check()).map_err(|error| 10)?;
+  start_component(&mut manager, &name, 0).map_err(|error| 11)?;
+  inject_instance_state(&mut manager.runtime, &id, &"stopped", 1, 0, 0);
+  supervise(&mut manager, 10).map_err(|error| 12)?;
+  let backoff = component_state(&manager, &name).map_err(|error| 13)?;
+  if state_name(&backoff) != "backoff" {
+    return Err(14);
+  }
+  supervise(&mut manager, 1009).map_err(|error| 15)?;
+  if restart_count(&mut manager, &name) != 0 {
+    return Err(16);
+  }
+  supervise(&mut manager, 1010).map_err(|error| 17)?;
+  let running = component_state(&manager, &name).map_err(|error| 18)?;
+  if state_name(&running) != "running" || restart_count(&mut manager, &name) != 1 {
+    return Err(19);
+  }
+  inject_instance_state(&mut manager.runtime, &id, &"stopped", 1, 0, 0);
+  run_supervision_loop(&mut manager, 1020, 1000, 3).map_err(|error| 20)?;
+  let gave_up = component_state(&manager, &name).map_err(|error| 21)?;
+  if state_name(&gave_up) != "gave_up" || restart_count(&mut manager, &name) != 1 {
+    return Err(22);
+  }
+  restart_component(&mut manager, &name, 3020).map_err(|error| 23)?;
+  inject_instance_state(&mut manager.runtime, &id, &"stopped", 0, 0, 0);
+  run_supervision_loop(&mut manager, 3030, 1000, 3).map_err(|error| 24)?;
+  let clean_exit = component_state(&manager, &name).map_err(|error| 25)?;
+  if state_name(&clean_exit) != "stopped" || restart_count(&mut manager, &name) != 0 {
+    return Err(26);
+  }
+  restart_component(&mut manager, &name, 5030).map_err(|error| 27)?;
+  stop_component(&mut manager, &name, 5040).map_err(|error| 28)?;
+  run_supervision_loop(&mut manager, 5040, 1000, 3).map_err(|error| 29)?;
+  let stopped = component_state(&manager, &name).map_err(|error| 30)?;
+  if state_name(&stopped) != "stopped" {
+    return Err(31);
+  }
+  let probe = "probe";
+  let probe_id = instance_id_for(&probe, 0);
+  let health = new_health_check_spec(true, 1000, 1000, 2, 0);
+  register_component(&mut manager, probe.clone(), digest.clone(), "no", 0, 0, health).map_err(|error| 32)?;
+  start_component(&mut manager, &probe, 7040).map_err(|error| 33)?;
+  inject_instance_state(&mut manager.runtime, &probe_id, &"running", 0, 2, 1000);
+  let report = supervise(&mut manager, 8040).map_err(|error| 34)?;
+  let unhealthy = component_state(&manager, &probe).map_err(|error| 35)?;
+  if report.unhealthy.len() != 1 || state_name(&unhealthy) != "unhealthy" {
+    return Err(36);
+  }
+  return Ok(0);
+}
+
+fn test_key() -> Secret
+  intent "ADR 0037 の公開試験鍵"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = Bytes.new();
+  let mut i = 0;
+  while i < 32 {
+    bytes.push(i);
+    i = i + 1;
+  }
+  return Secret.from_bytes(bytes);
+}
+
+fn request(line: &String, auth: &String, body: &String) -> Result<HttpRequest, Int>
+  intent "実 HTTP パーサーを通す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = line.as_bytes();
+  bytes.extend(&" HTTP/1.1\r\nHost: test\r\n".as_bytes());
+  if auth != "" {
+    bytes.extend(&"Authorization: ".as_bytes());
+    bytes.extend(&auth.as_bytes());
+    bytes.extend(&"\r\n".as_bytes());
+  }
+  if body != "" {
+    bytes.extend(&"Content-Length: ".as_bytes());
+    bytes.extend(&int_to_bytes(body.byte_len()));
+    bytes.extend(&"\r\n".as_bytes());
+  }
+  bytes.extend(&"\r\n".as_bytes());
+  bytes.extend(&body.as_bytes());
+  let mut parser = http.parser(&http.default_limits());
+  return match parser.feed(&bytes, 0) {
+    Ok(HttpProgress.Done(req, _)) => Ok(req),
+    _ => Err(90),
+  };
+}
+
+fn image_exists(digest: &String) -> Bool
+  intent "試験 digest の展開を模擬する"
+  requires none
+  ensures none
+  effects none
+{
+  return digest.byte_len() == 71;
+}
+
+fn execute(call: &PreparedInvocation) -> Option<InvocationOutcome>
+  intent "第2段の評価関数に試験用の実行結果を渡す"
+  requires none
+  ensures none
+  effects none
+{
+  let target = create_invocation_cleanup_target(&"test", &"/test", &"/test/rootfs", 0);
+  let failed_items = List.new();
+  match evaluate_invocation_cleanup(&target, &failed_items) {
+    Err(_) => {
+      return None;
+    }
+    Ok(cleanup) => {
+      let stdout = "{\"status_code\":200,\"headers\":[],\"payload\":\"e30=\"}".as_bytes();
+      let mut code = 0;
+      if call.call.call_id == "failure" {
+        code = 1;
+      }
+      let execution = new_execution_result(code, stdout, Bytes.new(), 1, call.call.call_id == "timeout", false);
+      return Some(evaluate_invocation_outcome(&call.declaration, &execution, &cleanup));
+    }
+  }
+}
+
+fn declaration() -> String
+  intent "入口3種を持つ関数を宣言する"
+  requires none
+  ensures none
+  effects none
+{
+  return "{\"name\":\"echo\",\"version\":\"v1\",\"image_digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"entrypoints\":{\"http\":{\"enabled\":true},\"queue\":{\"enabled\":true},\"schedule\":{\"enabled\":true,\"cron\":\"* * * * *\"}},\"resources\":{\"payload_in_bytes\":4},\"retry_policy\":{\"backoff_seconds\":3,\"max_retries\":1}}";
+}
+
+fn summon_transport(path: &String, body: &Bytes, id: &String) -> Option<HttpResponse>
+  intent "Exercise the pinned Summon HTTP entrance through its request parser and invocation boundary."
+  requires none
+  ensures none
+  effects none
+{
+  let key = test_key();
+  let mut entrance = new_entrance(2, 1, false);
+  let admin = "Bearer sigil1.AAAAAAAAAGQAAAAAAAABLAAMc3VtbW9uLmFkbWluAAF4.E_A3SNHqWkiP9ewktERUWio2E4T2CdYQo3W9gt6uBaA";
+  let bearer = "bEaReR sigil1.AAAAAAAAAGQAAAAAAAABLAALc3VtbW9uLmVjaG8AAXg.pYjTtMFXZJ4hrKEzj_bYHVOFMCe9du0ioMlPHoIrjo4";
+  let registration = request(&"POST /admin/functions", &admin, &declaration()).ok()?;
+  if admin_http(&mut entrance, &registration, &key, 120, image_exists).status() != 201 {
+    return None;
+  }
+  let mut line = "POST ".as_bytes();
+  line.extend(&path.as_bytes());
+  return match request(&line.to_string_utf8().unwrap_or(""), &bearer, &body.to_string_utf8().unwrap_or("")) {
+    Ok(value) => Some(invocation_http(&mut entrance, &value, &key, id.clone(), 120, execute)),
+    Err(_) => None,
+  };
+}
+
+fn summon_cases() -> Result<Int, Int>
+  intent "Map the pinned Summon HTTP success and missing-function response to workflow outcomes."
+  requires none
+  ensures none
+  effects none
+{
+  let echo = dispatch_for(&"{\"type\":\"summon\",\"name\":\"echo\"}", "summon-test")?;
+  match invoke_summon(&echo, &"{}".as_bytes(), summon_transport) {
+    Outcome.Success(body) => {
+      if body != "{}".as_bytes() {
+        return Err(40);
+      }
+    }
+    _ => {
+      return Err(41);
+    }
+  }
+  let missing = dispatch_for(&"{\"type\":\"summon\",\"name\":\"missing\"}", "summon-test")?;
+  match invoke_summon(&missing, &"{}".as_bytes(), summon_transport) {
+    Outcome.PermanentFailure => {}
+    _ => {
+      return Err(42);
+    }
+  }
+  return Ok(0);
+}
+
+fn queue_flow(port: Int) -> Result<Int, Int>
+  intent "Exchange a job and a correlated completion with a real Herald TCP server."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let dispatch = dispatch_for(&"{\"type\":\"queue\",\"name\":\"jobs\"}", "queue-test")?;
+  let other = dispatch_for(&"{\"type\":\"queue\",\"name\":\"jobs\"}", "other-run")?;
+  let mut client = connect(&"127.0.0.1", port, 3000).map_err(|error| 50)?;
+  let id = enqueue_step(&mut client, &dispatch, &"results", &"{}".as_bytes()).map_err(|error| 51)?;
+  let job = client.dequeue(&"jobs", 30, 0).map_err(|error| 52)?.ok_or(53)?;
+  let mut expected = "{\"step_run_id\":\"".as_bytes();
+  expected.extend(&dispatch.step_run_id().as_bytes());
+  expected.extend(&"\",\"reply_queue\":\"results\",\"input\":{}}".as_bytes());
+  if job.id != id || job.payload != expected {
+    return Err(54);
+  }
+  client.ack(&"jobs", job.id, &job.lease_token).map_err(|error| 55)?;
+  let mut event = "{\"step_run_id\":\"".as_bytes();
+  event.extend(&dispatch.step_run_id().as_bytes());
+  event.extend(&"\",\"status\":\"ok\",\"output\":{\"done\":true}}".as_bytes());
+  client.enqueue(&"results", event, 0, 0).map_err(|error| 56)?;
+  let delivery = receive_completion(&mut client, &"results").map_err(|error| 57)?.ok_or(58)?;
+  if completion_outcome(&delivery, &other).map_err(|error| 59)?.is_some() {
+    return Err(60);
+  }
+  match completion_outcome(&delivery, &dispatch).map_err(|error| 61)? {
+    Some(Outcome.Success(output)) => {
+      if output != "{\"done\":true}".as_bytes() {
+        return Err(62);
+      }
+    }
+    _ => {
+      return Err(63);
+    }
+  }
+  acknowledge_completion(&mut client, &"results", &delivery).map_err(|error| 64)?;
+  let stats = client.inspect(&"results").map_err(|error| 65)?;
+  if stats.leased != 0 || stats.ready != 0 {
+    return Err(66);
+  }
+  return Ok(0);
+}
+
+pub fn main() -> Int
+  intent "Run all three component boundary tests."
+  requires none
+  ensures none
+  effects clock, env, fs, net.server, task
+{
+  match process_cases() {
+    Err(code) => {
+      return code;
+    }
+    Ok(_) => {}
+  }
+  match summon_cases() {
+    Err(code) => {
+      return code;
+    }
+    Ok(_) => {}
+  }
+  let mut config = with_listen(default_config(), "127.0.0.1", 0);
+  config = with_queue(config, "jobs");
+  config = with_queue(config, "results");
+  config = with_data_dir(config, env.get(&"ORCHESTRA_TEST_QUEUE_DB").unwrap_or("/tmp/orchestra_stage3_db"));
+  match open_hub(config) {
+    Ok(hub) => {
+      match listen_on(&hub.config) {
+        Ok(listener) => {
+          let port = listener.local_port();
+          let shared = share_hub(hub);
+          let mut tests = List.new();
+          tests.push(move || match queue_flow(port) {
+            Ok(code) => code,
+            Err(code) => code,
+          });
+          tests.push(move || serve(&listener, &shared));
+          return task.race(tests);
+        }
+        Err(_) => {
+          return 70;
+        }
+      }
+    }
+    Err(_) => {
+      return 71;
+    }
+  }
+}

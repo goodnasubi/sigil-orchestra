@@ -1,0 +1,173 @@
+module orchestra_external
+  targets server
+  trust none
+
+use herald_client.Client;
+use herald_client.ClientError;
+use herald_wire.Leased;
+use herald_wire.valid_queue_name;
+use orchestra.Dispatch;
+use orchestra.Outcome;
+use orchestra.Target;
+use summon_core.json_escape_str;
+use summon_core.validate_function_name;
+
+pub enum QueueError {
+  InvalidDispatch,
+  InvalidPayload,
+  InvalidEvent,
+  Herald(ClientError),
+}
+
+pub fn invoke_summon(dispatch: &Dispatch, payload: &Bytes, send: fn(&String, &Bytes, &String) -> Option<HttpResponse>) -> Outcome
+  intent "Send a JSON POST to the configured Summon entrance, using the step run ID for request correlation."
+  requires none
+  ensures none
+  effects of(send)
+{
+  let step = dispatch.definition();
+  let mut name = "";
+  match step.execution_target() {
+    Target.Summon(value) => {
+      name = value;
+    }
+    _ => {
+      return Outcome.PermanentFailure;
+    }
+  }
+  if !validate_function_name(&name) || payload.byte_len() > 262144 || json.parse(&payload).is_err() {
+    return Outcome.PermanentFailure;
+  }
+  let mut path = "/functions/".as_bytes();
+  path.extend(&name.as_bytes());
+  let route = path.to_string_utf8().unwrap_or("");
+  let reply = send(&route, &payload, &dispatch.step_run_id());
+  if reply.is_none() {
+    return Outcome.TransientFailure;
+  }
+  let response = reply.unwrap_or(HttpResponse.new(503, Bytes.new()));
+  let status = response.status();
+  if status >= 200 && status < 300 {
+    return Outcome.Success(response.body());
+  }
+  if status == 408 || status == 429 || (status >= 500 && status < 600) {
+    return Outcome.TransientFailure;
+  }
+  return Outcome.PermanentFailure;
+}
+
+pub fn enqueue_step(client: &mut Client, dispatch: &Dispatch, reply_queue: &String, payload: &Bytes) -> Result<Int, QueueError>
+  intent "Enqueue an attempt on Herald with its correlation ID and the caller's completion queue."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  let step = dispatch.definition();
+  let queue = match step.execution_target() {
+    Target.Queue(value) => Ok(value),
+    _ => Err(QueueError.InvalidDispatch),
+  }?;
+  if payload.byte_len() > 262144 || json.parse(&payload).is_err() || reply_queue == queue || !valid_queue_name(&reply_queue.as_bytes()) {
+    return Err(QueueError.InvalidPayload);
+  }
+  let mut job = "{\"step_run_id\":\"".as_bytes();
+  job.extend(&json_escape_str(&dispatch.step_run_id()));
+  job.extend(&"\",\"reply_queue\":\"".as_bytes());
+  job.extend(&json_escape_str(&reply_queue));
+  job.extend(&"\",\"input\":".as_bytes());
+  job.extend(&payload);
+  job.extend(&"}".as_bytes());
+  return client.enqueue(&queue, job, 0, 0).map_err(|error| QueueError.Herald(error));
+}
+
+pub fn receive_completion(client: &mut Client, reply_queue: &String) -> Result<Option<Leased>, ClientError>
+  intent "Lease a completion event without acknowledging it before workflow state is saved."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return client.dequeue(&reply_queue, 30, 0);
+}
+
+pub fn acknowledge_completion(client: &mut Client, reply_queue: &String, delivery: &Leased) -> Result<Bool, ClientError>
+  intent "Acknowledge the completion after the workflow transition has been committed."
+  requires none
+  ensures none
+  effects clock, net.client, task.spawn, task.suspend
+{
+  return client.ack(&reply_queue, delivery.id, &delivery.lease_token);
+}
+
+pub fn completion_outcome(delivery: &Leased, dispatch: &Dispatch) -> Result<Option<Outcome>, QueueError>
+  intent "Decode a worker completion only for the matching workflow attempt."
+  requires none
+  ensures none
+  effects none
+{
+  let step = dispatch.definition();
+  match step.execution_target() {
+    Target.Queue(_) => {}
+    _ => {
+      return Err(QueueError.InvalidDispatch);
+    }
+  }
+  let event = json.parse(&delivery.payload).map_err(|error| QueueError.InvalidEvent)?;
+  let nodes = event.nodes();
+  let fields = match nodes.get(event.root()) {
+    Some(JsonNode.Object(value)) => Ok(value.clone()),
+    _ => Err(QueueError.InvalidEvent),
+  }?;
+  let mut id = "";
+  let mut status = "";
+  let mut output = 0 - 1;
+  let mut i = 0;
+  while i < fields.len() {
+    let field = fields.get(i).map(|value| value.clone()).ok_or(QueueError.InvalidEvent)?;
+    match field.name() {
+      "step_run_id" => {
+        match nodes.get(field.index()) {
+          Some(JsonNode.Str(value)) => {
+            id = value.clone();
+          }
+          _ => {
+            return Err(QueueError.InvalidEvent);
+          }
+        }
+      }
+      "status" => {
+        match nodes.get(field.index()) {
+          Some(JsonNode.Str(value)) => {
+            status = value.clone();
+          }
+          _ => {
+            return Err(QueueError.InvalidEvent);
+          }
+        }
+      }
+      "output" => {
+        output = field.index();
+      }
+      _ => {
+        return Err(QueueError.InvalidEvent);
+      }
+    }
+    i = i + 1;
+  }
+  if id == "" {
+    return Err(QueueError.InvalidEvent);
+  }
+  if id != dispatch.step_run_id() {
+    return Ok(None);
+  }
+  if status == "ok" && output >= 0 {
+    let bytes = json.stringify(&JsonValue.new(nodes, output)).map_err(|error| QueueError.InvalidEvent)?;
+    return Ok(Some(Outcome.Success(bytes)));
+  }
+  if status == "retry" && output < 0 {
+    return Ok(Some(Outcome.TransientFailure));
+  }
+  if status == "failed" && output < 0 {
+    return Ok(Some(Outcome.PermanentFailure));
+  }
+  return Err(QueueError.InvalidEvent);
+}
