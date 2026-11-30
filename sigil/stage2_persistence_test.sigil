@@ -1,0 +1,655 @@
+module stage2_persistence_test
+  targets server
+  trust none
+
+use db.iohook.act_fail_io;
+use db.iohook.io_fault;
+use db.iohook.new_io_state;
+use db.iohook.op_wal_sync;
+use orchestra.Outcome;
+use orchestra.RunState;
+use orchestra.StepState;
+use orchestra.parse_workflow;
+use orchestra_persistence.OrchestraStore;
+use orchestra_persistence.OrchestraStoreError;
+use orchestra_persistence.cancel_run;
+use orchestra_persistence.close_orchestra_store;
+use orchestra_persistence.complete_step;
+use orchestra_persistence.create_run;
+use orchestra_persistence.find_running_runs;
+use orchestra_persistence.get_run_info;
+use orchestra_persistence.get_step_output;
+use orchestra_persistence.load_workflow;
+use orchestra_persistence.open_orchestra_store;
+use orchestra_persistence.poll_run;
+use orchestra_persistence.resume_run;
+use orchestra_persistence.save_workflow;
+use orchestra_persistence.set_io;
+use orchestra_persistence.workflow_exists;
+
+fn test_db_id() -> Bytes
+  intent "Construct a 16-byte fixed DB ID for test."
+  requires none
+  ensures none
+  effects none
+{
+  let mut id = Bytes.new();
+  id.push_u32_be(11);
+  id.push_u32_be(22);
+  id.push_u32_be(33);
+  id.push_u32_be(44);
+  return id;
+}
+
+fn check_res<T, E>(outcome: Result<T, E>, code: Int) -> Result<T, Int>
+  intent "Map any Result error to a test assertion code."
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Ok(v) => Ok(v),
+    Err(_) => Err(code),
+  };
+}
+
+fn check_opt<T>(opt: Option<T>, code: Int) -> Result<T, Int>
+  intent "Unwrap Option or return test assertion code."
+  requires none
+  ensures none
+  effects none
+{
+  return match opt {
+    Some(v) => Ok(v),
+    None => Err(code),
+  };
+}
+
+fn check_bool(cond: Bool, code: Int) -> Result<Bool, Int>
+  intent "Assert boolean condition."
+  requires none
+  ensures none
+  effects none
+{
+  if !cond {
+    return Err(code);
+  }
+  return Ok(true);
+}
+
+fn reopen(store: OrchestraStore, dir: &String) -> Result<OrchestraStore, OrchestraStoreError>
+  intent "Close the store handle and reopen from the same directory."
+  requires none
+  ensures none
+  effects fs
+{
+  let _ = close_orchestra_store(store)?;
+  return open_orchestra_store(dir.clone(), test_db_id());
+}
+
+fn test_schema_and_workflow(dir: &String) -> Result<Bool, Int>
+  intent "Test schema initialization, workflow definition persistence, and chunking."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 101)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-demo\",\"steps\":[{\"step_id\":\"step1\",\"target\":{\"type\":\"summon\",\"name\":\"step1\"}},{\"step_id\":\"step2\",\"depends_on\":[\"step1\"],\"target\":{\"type\":\"queue\",\"name\":\"step2\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 102)?;
+
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 103)?;
+
+  store = check_res(reopen(store, &dir), 104)?;
+
+  let exists = check_res(workflow_exists(&mut store, &"wf-demo"), 105)?;
+  check_bool(exists, 106)?;
+
+  let not_exists = check_res(workflow_exists(&mut store, &"wf-unknown"), 107)?;
+  check_bool(!not_exists, 108)?;
+
+  let loaded_wf = check_res(load_workflow(&mut store, &"wf-demo"), 109)?;
+  check_bool(loaded_wf.workflow_id() == "wf-demo", 110)?;
+  check_bool(loaded_wf.step_count() == 2, 111)?;
+
+  // Conflicting definition replacement must be rejected:
+  let conflict_payload = "{\"workflow_id\":\"wf-demo\",\"steps\":[{\"step_id\":\"stepX\",\"target\":{\"type\":\"summon\",\"name\":\"stepX\"}}]}".as_bytes();
+  let wf_conflict = check_res(parse_workflow(&conflict_payload), 112)?;
+  let save_conflict_res = save_workflow(&mut store, &wf_conflict, &conflict_payload, 110);
+  check_bool(save_conflict_res.is_err(), 113)?;
+
+  // Payload must parse and match the supplied workflow:
+  let bad_json = "{".as_bytes();
+  check_bool(save_workflow(&mut store, &wf, &bad_json, 110).is_err(), 115)?;
+  let other_payload = "{\"workflow_id\":\"wf-other\",\"steps\":[{\"step_id\":\"s\",\"target\":{\"type\":\"summon\",\"name\":\"s\"}}]}".as_bytes();
+  check_bool(save_workflow(&mut store, &wf, &other_payload, 110).is_err(), 116)?;
+  let other_exists = check_res(workflow_exists(&mut store, &"wf-other"), 117)?;
+  check_bool(!other_exists, 118)?;
+
+  // Idempotent re-save of identical payload succeeds:
+  check_res(save_workflow(&mut store, &wf, &json_payload, 110), 114)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_run_execution_and_snapshots(dir: &String) -> Result<Bool, Int>
+  intent "Test run creation, step transitions, and output snapshots in database."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 201)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-exec\",\"steps\":[{\"step_id\":\"step1\",\"target\":{\"type\":\"summon\",\"name\":\"step1\"}},{\"step_id\":\"step2\",\"depends_on\":[\"step1\"],\"target\":{\"type\":\"queue\",\"name\":\"step2\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 202)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 203)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-101", &wf, 1000), 204)?;
+
+  let dup_res = create_run(&mut store, &"run-101", &wf, 1000);
+  check_bool(dup_res.is_err(), 205)?;
+
+  let info0 = check_res(get_run_info(&mut store, &"run-101"), 206)?;
+  check_bool(info0.run_status() == RunState.Pending, 207)?;
+
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut run, 1010), 208)?, 209)?;
+  check_bool(d1.index() == 0, 210)?;
+  check_bool(d1.step_run_id() == "run-101:step1:1", 211)?;
+
+  let info1 = check_res(get_run_info(&mut store, &"run-101"), 212)?;
+  check_bool(info1.run_status() == RunState.Running, 213)?;
+
+  let step1_out = "{\"step1_result\":12345}".as_bytes();
+  let comp1 = check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.Success(step1_out.clone()), 1020), 214)?;
+  check_bool(comp1, 215)?;
+
+  let snap1 = check_opt(check_res(get_step_output(&mut store, &"run-101", 0), 216)?, 217)?;
+  check_bool(snap1 == step1_out, 218)?;
+
+  let d2 = check_opt(check_res(poll_run(&mut store, &mut run, 1030), 219)?, 220)?;
+  check_bool(d2.index() == 1, 221)?;
+  check_bool(d2.step_run_id() == "run-101:step2:1", 222)?;
+
+  let step2_out = "{\"step2_result\":true}".as_bytes();
+  let comp2 = check_res(complete_step(&mut store, &mut run, 1, 1, Outcome.Success(step2_out.clone()), 1040), 223)?;
+  check_bool(comp2, 224)?;
+
+  check_bool(run.status() == RunState.Succeeded, 225)?;
+
+  let info2 = check_res(get_run_info(&mut store, &"run-101"), 226)?;
+  check_bool(info2.run_status() == RunState.Succeeded, 227)?;
+
+  let snap2 = check_opt(check_res(get_step_output(&mut store, &"run-101", 1), 228)?, 229)?;
+  check_bool(snap2 == step2_out, 230)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_crash_recovery_and_resume(dir: &String) -> Result<Bool, Int>
+  intent "Test daemon restart detection of Running runs and resuming from incomplete steps without re-executing completed ones."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 301)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-crash\",\"steps\":[{\"step_id\":\"stepA\",\"target\":{\"type\":\"summon\",\"name\":\"stepA\"}},{\"step_id\":\"stepB\",\"depends_on\":[\"stepA\"],\"target\":{\"type\":\"queue\",\"name\":\"stepB\"}},{\"step_id\":\"stepC\",\"depends_on\":[\"stepB\"],\"target\":{\"type\":\"process\",\"name\":\"sigix\",\"operation\":\"restart\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 302)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 303)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-crash-1", &wf, 2000), 304)?;
+
+  let _ = check_opt(check_res(poll_run(&mut store, &mut run, 2010), 305)?, 306)?;
+  let step_a_out = "{\"stepA\":\"ok\"}".as_bytes();
+  let _ = check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.Success(step_a_out.clone()), 2020), 307)?;
+
+  let d_b = check_opt(check_res(poll_run(&mut store, &mut run, 2030), 308)?, 309)?;
+  check_bool(d_b.index() == 1, 310)?;
+  check_bool(d_b.step_run_id() == "run-crash-1:stepB:1", 311)?;
+
+  // SIMULATE CRASH: Close store abruptly while stepB is in Running state.
+  let _ = close_orchestra_store(store);
+
+  // RESTART DAEMON: Open store afresh.
+  let mut store2 = check_res(open_orchestra_store(dir.clone(), test_db_id()), 312)?;
+
+  // 1. Detection of Running state upon restart:
+  let running_list = check_res(find_running_runs(&mut store2), 313)?;
+  let mut found = false;
+  let mut i = 0;
+  while i < running_list.len() {
+    match running_list.get(i) {
+      Some(id) => {
+        if id == "run-crash-1" {
+          found = true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  check_bool(found, 314)?;
+
+  // 2. Resume processing:
+  let mut resumed_run = check_res(resume_run(&mut store2, &"run-crash-1", 3000), 315)?;
+
+  // Step 0 (stepA) was succeeded before crash -> must NOT be re-executed!
+  let st0 = check_opt(resumed_run.step_state(0), 316)?;
+  check_bool(st0 == StepState.Succeeded, 317)?;
+
+  let out0 = check_opt(resumed_run.output(0), 318)?;
+  check_bool(out0 == step_a_out, 319)?;
+
+  // Step 1 (stepB) was running when crashed -> safely resumed in Pending state at cursor 1.
+  check_bool(resumed_run.cursor_index() == 1, 320)?;
+  let st1 = check_opt(resumed_run.step_state(1), 321)?;
+  check_bool(st1 == StepState.Pending, 322)?;
+
+  // 3. Continue execution from resumed step 1:
+  let d_b_resumed = check_opt(check_res(poll_run(&mut store2, &mut resumed_run, 3010), 323)?, 324)?;
+  check_bool(d_b_resumed.index() == 1, 325)?;
+  check_bool(d_b_resumed.step_run_id() == "run-crash-1:stepB:1", 326)?;
+
+  let step_b_out = "{\"stepB\":\"recovered_ok\"}".as_bytes();
+  check_res(complete_step(&mut store2, &mut resumed_run, 1, 1, Outcome.Success(step_b_out.clone()), 3020), 327)?;
+
+  // Step 2 (stepC):
+  let d_c = check_opt(check_res(poll_run(&mut store2, &mut resumed_run, 3030), 328)?, 329)?;
+  check_bool(d_c.index() == 2, 330)?;
+  check_bool(d_c.step_run_id() == "run-crash-1:stepC:1", 331)?;
+
+  let step_c_out = "{\"stepC\":\"final_ok\"}".as_bytes();
+  check_res(complete_step(&mut store2, &mut resumed_run, 2, 1, Outcome.Success(step_c_out.clone()), 3040), 332)?;
+
+  check_bool(resumed_run.status() == RunState.Succeeded, 333)?;
+
+  let info_final = check_res(get_run_info(&mut store2, &"run-crash-1"), 334)?;
+  check_bool(info_final.run_status() == RunState.Succeeded, 335)?;
+
+  let _ = close_orchestra_store(store2);
+  return Ok(true);
+}
+
+fn test_cancel_persistence(dir: &String) -> Result<Bool, Int>
+  intent "Test run cancellation persistence."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 401)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-cancel\",\"steps\":[{\"step_id\":\"step1\",\"target\":{\"type\":\"summon\",\"name\":\"step1\"}},{\"step_id\":\"step2\",\"depends_on\":[\"step1\"],\"target\":{\"type\":\"queue\",\"name\":\"step2\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 402)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 403)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-can-1", &wf, 4000), 404)?;
+
+  let _ = check_opt(check_res(poll_run(&mut store, &mut run, 4010), 405)?, 406)?;
+
+  let cancelled = check_res(cancel_run(&mut store, &mut run, 4020), 407)?;
+  check_bool(cancelled, 408)?;
+
+  store = check_res(reopen(store, &dir), 409)?;
+
+  let info = check_res(get_run_info(&mut store, &"run-can-1"), 410)?;
+  check_bool(info.run_status() == RunState.Cancelled, 411)?;
+
+  // Terminal runs must not be recovered or have their status rewritten:
+  check_bool(resume_run(&mut store, &"run-can-1", 4030).is_err(), 412)?;
+  let info2 = check_res(get_run_info(&mut store, &"run-can-1"), 413)?;
+  check_bool(info2.run_status() == RunState.Cancelled, 414)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_wal_sync_fault(dir: &String) -> Result<Bool, Int>
+  intent "Test WAL sync fault injection ensures transaction abort and clean recovery."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 501)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-fault\",\"steps\":[{\"step_id\":\"step1\",\"target\":{\"type\":\"summon\",\"name\":\"step1\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 502)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 503)?;
+
+  let mut io = new_io_state();
+  io.faults.push(io_fault(1, op_wal_sync(), act_fail_io()));
+  let _ = set_io(&mut store, io);
+
+  let run_res = create_run(&mut store, &"run-fault-1", &wf, 5000);
+  check_bool(run_res.is_err(), 504)?;
+
+  let _ = close_orchestra_store(store);
+
+  let mut store2 = check_res(open_orchestra_store(dir.clone(), test_db_id()), 505)?;
+
+  let info_res = get_run_info(&mut store2, &"run-fault-1");
+  check_bool(info_res.is_err(), 506)?;
+
+  let exists = check_res(workflow_exists(&mut store2, &"wf-fault"), 507)?;
+  check_bool(exists, 508)?;
+
+  let _ = close_orchestra_store(store2);
+  return Ok(true);
+}
+
+fn test_timeout_transition_persistence(dir: &String) -> Result<Bool, Int>
+  intent "Test timeout in complete_step persists Failed/RetryWait state even when returning false."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 801)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-timeout\",\"steps\":[{\"step_id\":\"stepT\",\"timeout_seconds\":1,\"retry\":{\"max_retries\":0},\"target\":{\"type\":\"summon\",\"name\":\"stepT\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 802)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 803)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-timeout-1", &wf, 1000), 804)?;
+  let d = check_opt(check_res(poll_run(&mut store, &mut run, 1000), 805)?, 806)?;
+  check_bool(d.index() == 0, 807)?;
+
+  let comp = check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.TransientFailure, 2500), 808)?;
+  check_bool(!comp, 809)?;
+
+  check_bool(run.status() == RunState.Failed, 810)?;
+
+  let info = check_res(get_run_info(&mut store, &"run-timeout-1"), 811)?;
+  check_bool(info.run_status() == RunState.Failed, 812)?;
+
+  let running = check_res(find_running_runs(&mut store), 814)?;
+  let mut i = 0;
+  let mut found_timed_out = false;
+  while i < running.len() {
+    match running.get(i) {
+      Some(id) => {
+        if id == "run-timeout-1" {
+          found_timed_out = true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  check_bool(!found_timed_out, 815)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_retry_backoff_recovery(dir: &String) -> Result<Bool, Int>
+  intent "Test resume_run restores accumulated attempt count and retry delay backoff schedule."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 831)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-retry\",\"steps\":[{\"step_id\":\"stepR\",\"retry\":{\"initial_delay_ms\":1000,\"max_retries\":2},\"target\":{\"type\":\"summon\",\"name\":\"stepR\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 832)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 833)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-retry-1", &wf, 1000), 834)?;
+
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut run, 1000), 835)?, 836)?;
+  check_bool(d1.attempt_number() == 1, 837)?;
+  check_bool(d1.step_run_id() == "run-retry-1:stepR:1", 838)?;
+
+  let _ = check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.TransientFailure, 1050), 839)?;
+  let st_retry = check_opt(run.step_state(0), 840)?;
+  check_bool(st_retry == StepState.RetryWait, 841)?;
+  check_bool(run.attempt_count() == 1, 842)?;
+  check_bool(run.retry_delay_ms() == 1000, 843)?;
+
+  let mut resumed = check_res(resume_run(&mut store, &"run-retry-1", 1500), 845)?;
+  check_bool(resumed.attempt_count() == 1, 846)?;
+  check_bool(resumed.retry_delay_ms() == 1000, 847)?;
+  let st_resumed = check_opt(resumed.step_state(0), 848)?;
+  check_bool(st_resumed == StepState.RetryWait, 849)?;
+
+  let d_too_early = check_res(poll_run(&mut store, &mut resumed, 1500), 850)?;
+  check_bool(d_too_early.is_none(), 851)?;
+
+  let d2 = check_opt(check_res(poll_run(&mut store, &mut resumed, 2100), 852)?, 853)?;
+  check_bool(d2.attempt_number() == 2, 854)?;
+  check_bool(d2.step_run_id() == "run-retry-1:stepR:2", 855)?;
+
+  let out2 = "{\"ok\":true}".as_bytes();
+  let comp2 = check_res(complete_step(&mut store, &mut resumed, 0, 2, Outcome.Success(out2), 2150), 856)?;
+  check_bool(comp2, 857)?;
+  check_bool(resumed.status() == RunState.Succeeded, 858)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn test_atomic_in_memory_transitions(dir: &String) -> Result<Bool, Int>
+  intent "Test in-memory run is not mutated when transaction/commit fails."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 871)?;
+
+  let json_payload = "{\"workflow_id\":\"wf-atomic\",\"steps\":[{\"step_id\":\"stepA\",\"target\":{\"type\":\"summon\",\"name\":\"stepA\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 872)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 873)?;
+
+  let mut run = check_res(create_run(&mut store, &"run-atomic-1", &wf, 1000), 874)?;
+
+  let mut io = new_io_state();
+  io.faults.push(io_fault(1, op_wal_sync(), act_fail_io()));
+  let _ = set_io(&mut store, io);
+
+  let poll_res = poll_run(&mut store, &mut run, 1010);
+  check_bool(poll_res.is_err(), 875)?;
+
+  check_bool(run.status() == RunState.Pending, 876)?;
+  let st_pending = check_opt(run.step_state(0), 877)?;
+  check_bool(st_pending == StepState.Pending, 878)?;
+  check_bool(run.attempt_count() == 0, 879)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn durability_phase1(dir: &String) -> Result<Bool, Int>
+  intent "Execute phase 1 of process force-kill durability test: step 0 succeeds, step 1 enters Running, then signal readiness."
+  requires none
+  ensures none
+  effects console, fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 601)?;
+
+  let json_payload = "{\"workflow_id\":\"dur-wf\",\"steps\":[{\"step_id\":\"dstep0\",\"target\":{\"type\":\"summon\",\"name\":\"dstep0\"}},{\"step_id\":\"dstep1\",\"depends_on\":[\"dstep0\"],\"target\":{\"type\":\"queue\",\"name\":\"dstep1\"}},{\"step_id\":\"dstep2\",\"depends_on\":[\"dstep1\"],\"target\":{\"type\":\"process\",\"name\":\"sigix\",\"operation\":\"reload\"}}]}".as_bytes();
+  let wf = check_res(parse_workflow(&json_payload), 602)?;
+  check_res(save_workflow(&mut store, &wf, &json_payload, 100), 603)?;
+
+  let mut run = check_res(create_run(&mut store, &"dur-run-1", &wf, 6000), 604)?;
+
+  let _ = check_opt(check_res(poll_run(&mut store, &mut run, 6010), 605)?, 606)?;
+  let step0_out = "{\"dstep0\":\"done\"}".as_bytes();
+  check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.Success(step0_out.clone()), 6020), 607)?;
+
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut run, 6030), 608)?, 609)?;
+  check_bool(d1.index() == 1, 610)?;
+  check_bool(d1.step_run_id() == "dur-run-1:dstep1:1", 611)?;
+
+  console.log(&"ORCHESTRA_DURABILITY_READY");
+
+  let mut loop_counter = 0;
+  while loop_counter < 1000000000 {
+    loop_counter = loop_counter + 1;
+  }
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+fn durability_phase2(dir: &String) -> Result<Bool, Int>
+  intent "Execute phase 2 of durability test after SIGKILL: detect running run, verify step 0 not re-executed, complete step 1 and step 2."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 701)?;
+
+  let running_list = check_res(find_running_runs(&mut store), 702)?;
+  let mut found = false;
+  let mut i = 0;
+  while i < running_list.len() {
+    match running_list.get(i) {
+      Some(id) => {
+        if id == "dur-run-1" {
+          found = true;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  check_bool(found, 703)?;
+
+  let mut resumed_run = check_res(resume_run(&mut store, &"dur-run-1", 7000), 704)?;
+
+  let st0 = check_opt(resumed_run.step_state(0), 705)?;
+  check_bool(st0 == StepState.Succeeded, 706)?;
+
+  let step0_out = "{\"dstep0\":\"done\"}".as_bytes();
+  let out0 = check_opt(resumed_run.output(0), 707)?;
+  check_bool(out0 == step0_out, 708)?;
+
+  check_bool(resumed_run.cursor_index() == 1, 709)?;
+
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut resumed_run, 7010), 710)?, 711)?;
+  check_bool(d1.index() == 1, 712)?;
+
+  let step1_out = "{\"dstep1\":\"resumed_ok\"}".as_bytes();
+  check_res(complete_step(&mut store, &mut resumed_run, 1, 1, Outcome.Success(step1_out.clone()), 7020), 713)?;
+
+  let d2 = check_opt(check_res(poll_run(&mut store, &mut resumed_run, 7030), 714)?, 715)?;
+  check_bool(d2.index() == 2, 716)?;
+
+  let step2_out = "{\"dstep2\":\"done\"}".as_bytes();
+  check_res(complete_step(&mut store, &mut resumed_run, 2, 1, Outcome.Success(step2_out.clone()), 7040), 717)?;
+
+  check_bool(resumed_run.status() == RunState.Succeeded, 718)?;
+
+  let info_final = check_res(get_run_info(&mut store, &"dur-run-1"), 719)?;
+  check_bool(info_final.run_status() == RunState.Succeeded, 720)?;
+
+  let _ = close_orchestra_store(store);
+  return Ok(true);
+}
+
+pub fn main() -> Int
+  intent "Execute orchestra persistence, recovery, and durability test suite. Returns 0 on success."
+  requires none
+  ensures none
+  effects console, env, fs
+{
+  let dir = env.get(&"ORCHESTRA_TEST_DB").unwrap_or("/tmp/orchestra_test_db");
+  let phase = env.get(&"ORCHESTRA_DURABILITY_PHASE").unwrap_or("");
+
+  if phase == "1" {
+    return match durability_phase1(&dir) {
+      Ok(_) => 0,
+      Err(code) => code,
+    };
+  }
+
+  if phase == "2" {
+    return match durability_phase2(&dir) {
+      Ok(_) => 0,
+      Err(code) => code,
+    };
+  }
+
+  match test_schema_and_workflow(&dir) {
+    Ok(_) => {
+      console.log(&"test_schema_and_workflow passed");
+    }
+    Err(code) => {
+      console.log(&"test_schema_and_workflow failed");
+      return code;
+    }
+  }
+
+  match test_run_execution_and_snapshots(&dir) {
+    Ok(_) => {
+      console.log(&"test_run_execution_and_snapshots passed");
+    }
+    Err(code) => {
+      console.log(&"test_run_execution_and_snapshots failed");
+      return code;
+    }
+  }
+
+  match test_crash_recovery_and_resume(&dir) {
+    Ok(_) => {
+      console.log(&"test_crash_recovery_and_resume passed");
+    }
+    Err(code) => {
+      console.log(&"test_crash_recovery_and_resume failed");
+      return code;
+    }
+  }
+
+  match test_cancel_persistence(&dir) {
+    Ok(_) => {
+      console.log(&"test_cancel_persistence passed");
+    }
+    Err(code) => {
+      console.log(&"test_cancel_persistence failed");
+      return code;
+    }
+  }
+
+  match test_wal_sync_fault(&dir) {
+    Ok(_) => {
+      console.log(&"test_wal_sync_fault passed");
+    }
+    Err(code) => {
+      console.log(&"test_wal_sync_fault failed");
+      return code;
+    }
+  }
+
+  match test_timeout_transition_persistence(&dir) {
+    Ok(_) => {
+      console.log(&"test_timeout_transition_persistence passed");
+    }
+    Err(code) => {
+      console.log(&"test_timeout_transition_persistence failed");
+      return code;
+    }
+  }
+
+  match test_retry_backoff_recovery(&dir) {
+    Ok(_) => {
+      console.log(&"test_retry_backoff_recovery passed");
+    }
+    Err(code) => {
+      console.log(&"test_retry_backoff_recovery failed");
+      return code;
+    }
+  }
+
+  match test_atomic_in_memory_transitions(&dir) {
+    Ok(_) => {
+      console.log(&"test_atomic_in_memory_transitions passed");
+    }
+    Err(code) => {
+      console.log(&"test_atomic_in_memory_transitions failed");
+      return code;
+    }
+  }
+
+  console.log(&"All persistence tests passed!");
+  return 0;
+}
