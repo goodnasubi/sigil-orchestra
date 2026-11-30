@@ -247,8 +247,8 @@ pub fn authorize(config: &AuthConfig, subject: &String, action: &Action) -> Resu
   ensures none
   effects none
 {
-  let role = role_of(config, subject).ok_or(AuthFailure.Forbidden)?;
-  if permits(&role, action) {
+  let role = role_of(&config, &subject).ok_or(AuthFailure.Forbidden)?;
+  if permits(&role, &action) {
     return Ok(role);
   }
   return Err(AuthFailure.Forbidden);

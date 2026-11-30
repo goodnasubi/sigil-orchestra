@@ -1,0 +1,797 @@
+module orchestra_portal
+  targets server
+  trust none
+
+use argus_observe.Level;
+use argus_query.LogFilter;
+use argus_query.log_filter;
+use argus_query.metric_summary;
+use argus_query.recent_logs;
+use db.database.Database;
+use orchestra.RunState;
+use orchestra.Workflow;
+use orchestra.parse_workflow;
+use orchestra_auth.Action;
+use orchestra_auth.AuthConfig;
+use orchestra_auth.AuthFailure;
+use orchestra_auth.authenticate_bearer;
+use orchestra_auth.authenticate_session;
+use orchestra_auth.authorize;
+use orchestra_persistence.OrchestraStore;
+use orchestra_persistence.cancel_run;
+use orchestra_persistence.create_run;
+use orchestra_persistence.get_run_info;
+use orchestra_persistence.load_workflow;
+use orchestra_persistence.resume_run;
+use orchestra_persistence.save_workflow;
+use orchestra_process.ComponentState;
+use orchestra_process.ProcessManager;
+use orchestra_process.component_state;
+use orchestra_process.restart_component;
+use orchestra_process.restart_count;
+use orchestra_process.start_component;
+use orchestra_process.state_name;
+use orchestra_process.stop_component;
+use orchestra_telemetry.Field;
+use orchestra_telemetry.Telemetry;
+use orchestra_telemetry.decimal_text;
+use orchestra_telemetry.emit_log;
+use orchestra_telemetry.field;
+use orchestra_telemetry.observe_run_finished;
+use orchestra_telemetry.set_active_runs;
+use orchestra_telemetry.set_component;
+
+pub struct OrchestraPortal {
+  auth: AuthConfig,
+  store: OrchestraStore,
+  pm: ProcessManager,
+  telemetry: Telemetry,
+  active_runs_count: Int,
+  argus_database: Option<Database>,
+}
+
+pub fn new_orchestra_portal(auth: AuthConfig, store: OrchestraStore, pm: ProcessManager, telemetry: Telemetry, argus_database: Option<Database>) -> OrchestraPortal
+  intent "Create an orchestra portal and REST API instance."
+  requires none
+  ensures none
+  effects none
+{
+  return OrchestraPortal {
+    auth: auth,
+    store: store,
+    pm: pm,
+    telemetry: telemetry,
+    active_runs_count: 0,
+    argus_database: argus_database,
+  };
+}
+
+fn starts_with(haystack: &String, prefix: &String) -> Bool
+  intent "Check if string starts with prefix."
+  requires none
+  ensures none
+  effects none
+{
+  let h = haystack.as_bytes();
+  let p = prefix.as_bytes();
+  if h.byte_len() < p.byte_len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < p.byte_len() {
+    if h.get(i).unwrap_or(0) != p.get(i).unwrap_or(1) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ends_with(haystack: &String, suffix: &String) -> Bool
+  intent "Check if string ends with suffix."
+  requires none
+  ensures none
+  effects none
+{
+  let h = haystack.as_bytes();
+  let s = suffix.as_bytes();
+  if h.byte_len() < s.byte_len() {
+    return false;
+  }
+  let offset = h.byte_len() - s.byte_len();
+  let mut i = 0;
+  while i < s.byte_len() {
+    if h.get(offset + i).unwrap_or(0) != s.get(i).unwrap_or(1) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn path_sub(path: &String, prefix_len: Int, suffix_len: Int) -> String
+  intent "Extract substring by prefix and suffix length."
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = path.as_bytes();
+  let total = bytes.byte_len();
+  if total < prefix_len + suffix_len {
+    return "";
+  }
+  let slice = bytes.slice(prefix_len, total - suffix_len).unwrap_or(Bytes.new());
+  return slice.to_string_utf8().unwrap_or("");
+}
+
+fn json_extract_string(payload: &Bytes, field_key: &String) -> Option<String>
+  intent "Extract a string field value from simple JSON object."
+  requires none
+  ensures none
+  effects none
+{
+  let doc = json.parse(&payload).ok()?;
+  let nodes = doc.nodes();
+  let root_idx = doc.root();
+  match nodes.get(root_idx) {
+    Some(JsonNode.Object(fields)) => {
+      let mut i = 0;
+      while i < fields.len() {
+        match fields.get(i) {
+          Some(f) => {
+            let key = f.name();
+            if key == field_key {
+              match nodes.get(f.index()) {
+                Some(JsonNode.Str(s)) => {
+                  return Some(s.clone());
+                }
+                _ => {}
+              }
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    _ => {}
+  }
+  return None;
+}
+
+fn known_components() -> List<String>
+  intent "Return the standard 11 Sigil components for the portal."
+  requires none
+  ensures none
+  effects none
+{
+  let mut list = List.new();
+  list.push("sigix".clone());
+  list.push("sigil-rune-auth".clone());
+  list.push("sigil-stash-kv".clone());
+  list.push("sigil-summon-functions".clone());
+  list.push("sigil-atlas-dns".clone());
+  list.push("sigil-shield-tls".clone());
+  list.push("sigil-aegis-waf".clone());
+  list.push("sigil-herald-queue".clone());
+  list.push("sigil-raven-mail".clone());
+  list.push("sigil-argus-observe".clone());
+  list.push("sigil-orchestra".clone());
+  return list;
+}
+
+fn json_response(status: Int, body: String) -> HttpResponse
+  intent "Build JSON response."
+  requires 200 <= status && status <= 599
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body.as_bytes()).with_header(&"content-type", &"application/json".as_bytes());
+}
+
+fn html_response(status: Int, body: String) -> HttpResponse
+  intent "Build HTML response."
+  requires 200 <= status && status <= 599
+  ensures none
+  effects none
+{
+  return HttpResponse.new(status, body.as_bytes()).with_header(&"content-type", &"text/html; charset=utf-8".as_bytes());
+}
+
+fn unauthorized_response() -> HttpResponse
+  intent "Build 401 response with WWW-Authenticate header."
+  requires none
+  ensures none
+  effects none
+{
+  return HttpResponse.new(401, "{\"error\":\"unauthorized\"}".as_bytes()).with_header(&"content-type", &"application/json".as_bytes()).with_header(&"www-authenticate", &"Bearer realm=\"sigil-orchestra\"".as_bytes());
+}
+
+fn forbidden_response() -> HttpResponse
+  intent "Build 403 response."
+  requires none
+  ensures none
+  effects none
+{
+  return json_response(403, "{\"error\":\"forbidden\"}".clone());
+}
+
+fn authenticate_request(config: &AuthConfig, request: &HttpRequest, now_ms: Int, session_validator: fn(&Secret) -> Option<Bytes>) -> Result<String, AuthFailure>
+  intent "Authenticate caller by Bearer token or session cookie."
+  requires none
+  ensures none
+  effects of(session_validator)
+{
+  match authenticate_bearer(&config, request.header(&"authorization"), now_ms) {
+    Ok(sub) => {
+      return Ok(sub);
+    }
+    Err(_) => {}
+  }
+  match authenticate_session(request.header(&"cookie"), session_validator) {
+    Ok(sub) => {
+      return Ok(sub);
+    }
+    Err(_) => {}
+  }
+  return Err(AuthFailure.Unauthorized);
+}
+
+fn run_state_str(run_st: &RunState) -> String
+  intent "String representation of run state."
+  requires none
+  ensures none
+  effects none
+{
+  return match run_st {
+    RunState.Pending => "pending",
+    RunState.Running => "running",
+    RunState.Paused => "paused",
+    RunState.Succeeded => "succeeded",
+    RunState.Failed => "failed",
+    RunState.Cancelled => "cancelled",
+  };
+}
+
+fn render_components_json(pm: &mut ProcessManager) -> String
+  intent "Render components JSON list."
+  requires none
+  ensures none
+  effects none
+{
+  let components = known_components();
+  let mut out = "[".as_bytes();
+  let mut i = 0;
+  while i < components.len() {
+    match components.get(i) {
+      Some(name) => {
+        if i > 0 {
+          out.push(44);
+        }
+        let st = match component_state(&pm, &name) {
+          Ok(s) => state_name(&s),
+          Err(_) => "stopped".clone(),
+        };
+        let restarts = restart_count(&mut pm, &name);
+        out.extend(&"{\"name\":\"".as_bytes());
+        out.extend(&name.as_bytes());
+        out.extend(&"\",\"state\":\"".as_bytes());
+        out.extend(&st.as_bytes());
+        out.extend(&"\",\"restarts\":".as_bytes());
+        out.extend(&decimal_text(restarts).as_bytes());
+        out.push(125);
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  out.push(93);
+  return out.to_string_utf8().unwrap_or("[]");
+}
+
+fn query_recent_logs(portal: &mut OrchestraPortal, limit: Int) -> List<String>
+  intent "Query recent logs from attached Argus database."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut opt_db = portal.argus_database.take();
+  let mut logs = List.new();
+  match opt_db {
+    Some(database) => {
+      let mut d = database;
+      let filter = log_filter(None, None, None, None, None);
+      match recent_logs(&mut d, &filter, limit, 1000) {
+        Ok(found) => {
+          logs = found;
+        }
+        Err(_) => {}
+      }
+      portal.argus_database = Some(d);
+    }
+    None => {}
+  }
+  return logs;
+}
+
+fn query_metric_samples(portal: &mut OrchestraPortal, metric_name: &String) -> Option<String>
+  intent "Query metric summary from attached Argus database."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut opt_db = portal.argus_database.take();
+  let mut summary_text = None;
+  match opt_db {
+    Some(database) => {
+      let mut d = database;
+      let component = "sigil-orchestra";
+      match metric_summary(&mut d, &component, &metric_name, &None, &None, 1000) {
+        Ok(summary) => {
+          let mut text = "{\"samples\":".as_bytes();
+          text.extend(&decimal_text(summary.samples).as_bytes());
+          text.extend(&",\"last_ts\":\"".as_bytes());
+          text.extend(&summary.last_ts.as_bytes());
+          text.extend(&"\"}".as_bytes());
+          summary_text = text.to_string_utf8().ok();
+        }
+        Err(_) => {}
+      }
+      portal.argus_database = Some(d);
+    }
+    None => {}
+  }
+  return summary_text;
+}
+
+pub fn render_portal_json(portal: &mut OrchestraPortal) -> String
+  intent "Render integrated portal state JSON."
+  requires none
+  ensures none
+  effects fs
+{
+  let components_json = render_components_json(&mut portal.pm);
+  let logs = query_recent_logs(portal, 20);
+  let mut logs_json = "[".as_bytes();
+  let mut i = 0;
+  while i < logs.len() {
+    match logs.get(i) {
+      Some(entry) => {
+        if i > 0 {
+          logs_json.push(44);
+        }
+        logs_json.extend(&entry.as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  logs_json.push(93);
+
+  let mut json_out = "{\"components\":".as_bytes();
+  json_out.extend(&components_json.as_bytes());
+  json_out.extend(&",\"active_runs\":".as_bytes());
+  json_out.extend(&decimal_text(portal.active_runs_count).as_bytes());
+  json_out.extend(&",\"logs\":".as_bytes());
+  json_out.extend(&logs_json);
+  json_out.push(125);
+  return json_out.to_string_utf8().unwrap_or("{}");
+}
+
+pub fn render_dashboard_html(portal: &mut OrchestraPortal) -> String
+  intent "Render Magic Circle integrated dashboard Web UI."
+  requires none
+  ensures none
+  effects fs
+{
+  let logs = query_recent_logs(portal, 10);
+  let mut out = "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>Sigil Orchestra 魔法陣ダッシュボード</title>".as_bytes();
+  out.extend(&"<style>body{background:#0a0e1a;color:#e2e8f0;font-family:sans-serif;margin:20px;}\n".as_bytes());
+  out.extend(&".magic-circle{border:2px solid #38bdf8;border-radius:50%;width:420px;height:420px;margin:20px auto;position:relative;display:flex;align-items:center;justify-content:center;}\n".as_bytes());
+  out.extend(&".node{padding:4px 8px;border-radius:4px;font-size:12px;background:#1e293b;border:1px solid #475569;margin:4px;}\n".as_bytes());
+  out.extend(&".healthy{color:#34d399;border-color:#34d399;}\n".as_bytes());
+  out.extend(&".stopped{color:#94a3b8;border-color:#64748b;}\n".as_bytes());
+  out.extend(&".panel{background:#111827;border:1px solid #1f2937;padding:12px;border-radius:6px;margin-bottom:16px;}\n".as_bytes());
+  out.extend(&"</style></head><body><h1>Sigil Orchestra 総合監視ポータル（魔法陣ダッシュボード）</h1>\n".as_bytes());
+
+  out.extend(&"<div class=\"panel\"><h2>監視対象部品一覧</h2><div style=\"display:flex;flex-wrap:wrap;\">".as_bytes());
+  let components = known_components();
+  let mut j = 0;
+  while j < components.len() {
+    match components.get(j) {
+      Some(name) => {
+        let st = match component_state(&portal.pm, &name) {
+          Ok(s) => state_name(&s),
+          Err(_) => "stopped".clone(),
+        };
+        let restarts = restart_count(&mut portal.pm, &name);
+        out.extend(&"<div class=\"node ".as_bytes());
+        if st == "running" {
+          out.extend(&"healthy".as_bytes());
+        } else {
+          out.extend(&"stopped".as_bytes());
+        }
+        out.extend(&"\"><strong>".as_bytes());
+        out.extend(&name.as_bytes());
+        out.extend(&"</strong> [".as_bytes());
+        out.extend(&st.as_bytes());
+        out.extend(&"] (再起動: ".as_bytes());
+        out.extend(&decimal_text(restarts).as_bytes());
+        out.extend(&")</div>".as_bytes());
+      }
+      None => {}
+    }
+    j = j + 1;
+  }
+  out.extend(&"</div></div>\n".as_bytes());
+
+  out.extend(&"<div class=\"panel\"><h2>直近ログ（Argus 連携）</h2><pre>".as_bytes());
+  let mut k = 0;
+  while k < logs.len() {
+    match logs.get(k) {
+      Some(line) => {
+        out.extend(&line.as_bytes());
+        out.push(10);
+      }
+      None => {}
+    }
+    k = k + 1;
+  }
+  out.extend(&"</pre></div>\n".as_bytes());
+
+  out.extend(&"<div class=\"panel\"><h2>操作（Operator）</h2>\n".as_bytes());
+  out.extend(&"<p>部品制御: POST /api/v1/components/{name}/(start|stop|restart)</p>\n".as_bytes());
+  out.extend(&"<p>ワークフロー制御: POST /api/v1/runs、POST /api/v1/runs/{id}/cancel</p>\n".as_bytes());
+  out.extend(&"</div></body></html>".as_bytes());
+  return out.to_string_utf8().unwrap_or("<!DOCTYPE html><html><body>Error</body></html>");
+}
+
+pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, now_ms: Int, session_validator: fn(&Secret) -> Option<Bytes>) -> HttpResponse
+  intent "Handle HTTP requests for the orchestra RESTful API and dashboard portal."
+  requires none
+  ensures none
+  effects fs, of(session_validator)
+{
+  let method = request.method();
+  let path = request.path().to_string_utf8().unwrap_or("");
+
+  let mut subject = "".clone();
+  match authenticate_request(&portal.auth, request, now_ms, session_validator) {
+    Ok(s) => {
+      subject = s;
+    }
+    Err(_) => {
+      return unauthorized_response();
+    }
+  }
+
+  if path == "/" || path == "/dashboard" {
+    if method != "GET" {
+      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+    }
+    match authorize(&portal.auth, &subject, &Action.ViewDashboard) {
+      Ok(_) => {
+        let html = render_dashboard_html(portal);
+        return html_response(200, html);
+      }
+      Err(_) => {
+        return forbidden_response();
+      }
+    }
+  }
+
+  if path == "/api/v1/portal" {
+    if method != "GET" {
+      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+    }
+    match authorize(&portal.auth, &subject, &Action.ViewDashboard) {
+      Ok(_) => {
+        let json_str = render_portal_json(portal);
+        return json_response(200, json_str);
+      }
+      Err(_) => {
+        return forbidden_response();
+      }
+    }
+  }
+
+  if path == "/api/v1/workflows" {
+    if method == "POST" {
+      match authorize(&portal.auth, &subject, &Action.ManageDefinitions) {
+        Ok(_) => {
+          let body = request.body();
+          match parse_workflow(&body) {
+            Ok(wf) => {
+              match save_workflow(&mut portal.store, &wf, &body, now_ms) {
+                Ok(_) => {
+                  let mut fields = List.new();
+                  fields.push(field("workflow_id".clone(), wf.id.clone()));
+                  let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"workflow_registered", &fields);
+                  let mut out = "{\"workflow_id\":\"".as_bytes();
+                  out.extend(&wf.id.as_bytes());
+                  out.extend(&"\",\"status\":\"registered\"}".as_bytes());
+                  return json_response(201, out.to_string_utf8().unwrap_or("{}"));
+                }
+                Err(_) => {
+                  return json_response(500, "{\"error\":\"storage_error\"}".clone());
+                }
+              }
+            }
+            Err(_) => {
+              return json_response(400, "{\"error\":\"invalid_workflow\"}".clone());
+            }
+          }
+        }
+      }
+    }
+    return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+  }
+
+  let wf_prefix = "/api/v1/workflows/";
+  if starts_with(&path, &wf_prefix) {
+    if method == "GET" {
+      match authorize(&portal.auth, &subject, &Action.QueryState) {
+        Ok(_) => {
+          let wf_id = path_sub(&path, 19, 0);
+          match load_workflow(&mut portal.store, &wf_id) {
+            Ok(wf) => {
+              let mut out = "{\"workflow_id\":\"".as_bytes();
+              out.extend(&wf.id.as_bytes());
+              out.extend(&"\",\"steps_count\":".as_bytes());
+              out.extend(&decimal_text(wf.ordered_steps.len()).as_bytes());
+              out.push(125);
+              return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+            }
+            Err(_) => {
+              return json_response(404, "{\"error\":\"not_found\"}".clone());
+            }
+          }
+        }
+        Err(_) => {
+          return forbidden_response();
+        }
+      }
+    }
+    return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+  }
+
+  if path == "/api/v1/runs" {
+    if method == "POST" {
+      match authorize(&portal.auth, &subject, &Action.ControlRuns) {
+        Ok(_) => {
+          let body = request.body();
+          match json_extract_string(&body, &"workflow_id") {
+            Some(wf_id) => {
+              let mut run_id = "".clone();
+              match json_extract_string(&body, &"run_id") {
+                Some(r) => {
+                  run_id = r;
+                }
+                None => {
+                  let mut def = "run-".as_bytes();
+                  def.extend(&decimal_text(now_ms).as_bytes());
+                  run_id = def.to_string_utf8().unwrap_or("run-0");
+                }
+              }
+              match load_workflow(&mut portal.store, &wf_id) {
+                Ok(wf) => {
+                  match create_run(&mut portal.store, &run_id, &wf, now_ms) {
+                    Ok(_) => {
+                      let mut fields = List.new();
+                      fields.push(field("run_id".clone(), run_id.clone()));
+                      fields.push(field("workflow_id".clone(), wf.id.clone()));
+                      let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"run_started", &fields);
+                      portal.active_runs_count = portal.active_runs_count + 1;
+                      let _ = set_active_runs(&mut portal.telemetry, portal.active_runs_count);
+                      let mut out = "{\"run_id\":\"".as_bytes();
+                      out.extend(&run_id.as_bytes());
+                      out.extend(&"\",\"state\":\"pending\"}".as_bytes());
+                      return json_response(201, out.to_string_utf8().unwrap_or("{}"));
+                    }
+                    Err(_) => {
+                      return json_response(500, "{\"error\":\"failed_to_create_run\"}".clone());
+                    }
+                  }
+                }
+                Err(_) => {
+                  return json_response(404, "{\"error\":\"workflow_not_found\"}".clone());
+                }
+              }
+            }
+            None => {
+              return json_response(400, "{\"error\":\"missing_workflow_id\"}".clone());
+            }
+          }
+        }
+      }
+    }
+    return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+  }
+
+  let runs_prefix = "/api/v1/runs/";
+  if starts_with(&path, &runs_prefix) {
+    let cancel_suffix = "/cancel";
+    if ends_with(&path, &cancel_suffix) {
+      if method == "POST" {
+        match authorize(&portal.auth, &subject, &Action.ControlRuns) {
+          Ok(_) => {
+            let run_id = path_sub(&path, 13, 7);
+            match resume_run(&mut portal.store, &run_id, now_ms) {
+              Ok(run) => {
+                let mut r = run;
+                match cancel_run(&mut portal.store, &mut r, now_ms) {
+                  Ok(_) => {
+                    let mut fields = List.new();
+                    fields.push(field("run_id".clone(), run_id.clone()));
+                    let _ = emit_log(&mut portal.telemetry, now_ms, Level.Warn, &"run_cancelled", &fields);
+                    let _ = observe_run_finished(&mut portal.telemetry, &"cancelled", 0.0);
+                    if portal.active_runs_count > 0 {
+                      portal.active_runs_count = portal.active_runs_count - 1;
+                      let _ = set_active_runs(&mut portal.telemetry, portal.active_runs_count);
+                    }
+                    let mut out = "{\"run_id\":\"".as_bytes();
+                    out.extend(&run_id.as_bytes());
+                    out.extend(&"\",\"state\":\"cancelled\"}".as_bytes());
+                    return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+                  }
+                  Err(_) => {
+                    return json_response(500, "{\"error\":\"failed_to_cancel\"}".clone());
+                  }
+                }
+              }
+              Err(_) => {
+                return json_response(404, "{\"error\":\"run_not_found\"}".clone());
+              }
+            }
+          }
+          Err(_) => {
+            return forbidden_response();
+          }
+        }
+      }
+      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+    }
+
+    if method == "GET" {
+      match authorize(&portal.auth, &subject, &Action.QueryState) {
+        Ok(_) => {
+          let run_id = path_sub(&path, 13, 0);
+          match get_run_info(&mut portal.store, &run_id) {
+            Ok(info) => {
+              let mut out = "{\"run_id\":\"".as_bytes();
+              out.extend(&info.run_id.as_bytes());
+              out.extend(&"\",\"state\":\"".as_bytes());
+              out.extend(&run_state_str(&info.state).as_bytes());
+              out.extend(&"\"}".as_bytes());
+              return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+            }
+            Err(_) => {
+              return json_response(404, "{\"error\":\"run_not_found\"}".clone());
+            }
+          }
+        }
+        Err(_) => {
+          return forbidden_response();
+        }
+      }
+    }
+    return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+  }
+
+  if path == "/api/v1/components" {
+    if method == "GET" {
+      match authorize(&portal.auth, &subject, &Action.QueryState) {
+        Ok(_) => {
+          let json_str = render_components_json(&mut portal.pm);
+          let mut out = "{\"components\":".as_bytes();
+          out.extend(&json_str.as_bytes());
+          out.push(125);
+          return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+        }
+        Err(_) => {
+          return forbidden_response();
+        }
+      }
+    }
+    return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+  }
+
+  let comp_prefix = "/api/v1/components/";
+  if starts_with(&path, &comp_prefix) {
+    let start_suffix = "/start";
+    let stop_suffix = "/stop";
+    let restart_suffix = "/restart";
+
+    if ends_with(&path, &start_suffix) {
+      if method == "POST" {
+        match authorize(&portal.auth, &subject, &Action.ControlComponents) {
+          Ok(_) => {
+            let name = path_sub(&path, 19, 6);
+            match start_component(&mut portal.pm, &name, now_ms) {
+              Ok(_) => {
+                let mut fields = List.new();
+                fields.push(field("component".clone(), name.clone()));
+                let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"component_started", &fields);
+                let restarts = restart_count(&mut portal.pm, &name);
+                let _ = set_component(&mut portal.telemetry, &name, true, restarts);
+                let mut out = "{\"name\":\"".as_bytes();
+                out.extend(&name.as_bytes());
+                out.extend(&"\",\"status\":\"started\"}".as_bytes());
+                return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+              }
+              Err(_) => {
+                return json_response(500, "{\"error\":\"start_failed\"}".clone());
+              }
+            }
+          }
+          Err(_) => {
+            return forbidden_response();
+          }
+        }
+      }
+      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+    }
+
+    if ends_with(&path, &stop_suffix) {
+      if method == "POST" {
+        match authorize(&portal.auth, &subject, &Action.ControlComponents) {
+          Ok(_) => {
+            let name = path_sub(&path, 19, 5);
+            match stop_component(&mut portal.pm, &name, now_ms) {
+              Ok(_) => {
+                let mut fields = List.new();
+                fields.push(field("component".clone(), name.clone()));
+                let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"component_stopped", &fields);
+                let restarts = restart_count(&mut portal.pm, &name);
+                let _ = set_component(&mut portal.telemetry, &name, false, restarts);
+                let mut out = "{\"name\":\"".as_bytes();
+                out.extend(&name.as_bytes());
+                out.extend(&"\",\"status\":\"stopped\"}".as_bytes());
+                return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+              }
+              Err(_) => {
+                return json_response(500, "{\"error\":\"stop_failed\"}".clone());
+              }
+            }
+          }
+          Err(_) => {
+            return forbidden_response();
+          }
+        }
+      }
+      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+    }
+
+    if ends_with(&path, &restart_suffix) {
+      if method == "POST" {
+        match authorize(&portal.auth, &subject, &Action.ControlComponents) {
+          Ok(_) => {
+            let name = path_sub(&path, 19, 8);
+            match restart_component(&mut portal.pm, &name, now_ms) {
+              Ok(_) => {
+                let mut fields = List.new();
+                fields.push(field("component".clone(), name.clone()));
+                let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"component_restarted", &fields);
+                let restarts = restart_count(&mut portal.pm, &name);
+                let _ = set_component(&mut portal.telemetry, &name, true, restarts);
+                let mut out = "{\"name\":\"".as_bytes();
+                out.extend(&name.as_bytes());
+                out.extend(&"\",\"status\":\"restarted\"}".as_bytes());
+                return json_response(200, out.to_string_utf8().unwrap_or("{}"));
+              }
+              Err(_) => {
+                return json_response(500, "{\"error\":\"restart_failed\"}".clone());
+              }
+            }
+          }
+          Err(_) => {
+            return forbidden_response();
+          }
+        }
+      }
+      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
+    }
+  }
+
+  return json_response(404, "{\"error\":\"not_found\"}".clone());
+}

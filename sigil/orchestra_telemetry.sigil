@@ -113,7 +113,7 @@ fn make_metric(component: &String, name: &String, kind: MetricKind, labels: &Lis
   ensures none
   effects none
 {
-  return metric(component, name, kind, labels).ok();
+  return metric(&component, &name, kind, &labels).ok();
 }
 
 fn build_metrics(component: &String) -> Option<Metrics>
@@ -125,16 +125,16 @@ fn build_metrics(component: &String) -> Option<Metrics>
   let no_labels = List.new();
   let status = "status";
   let target = "target";
-  let succeeded = make_metric(component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"succeeded"))?;
-  let failed = make_metric(component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"failed"))?;
-  let cancelled = make_metric(component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"cancelled"))?;
-  let duration = make_metric(component, &"orchestra_workflow_duration_seconds", MetricKind.Histogram(seconds_buckets()), &no_labels)?;
-  let summon_metric = make_metric(component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"summon"))?;
-  let queue_metric = make_metric(component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"queue"))?;
-  let http_metric = make_metric(component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"http"))?;
-  let process_metric = make_metric(component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"process"))?;
-  let active = make_metric(component, &"orchestra_active_runs", MetricKind.Gauge, &no_labels)?;
-  let dropped = make_metric(component, &"orchestra_telemetry_dropped_total", MetricKind.Counter, &no_labels)?;
+  let succeeded = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"succeeded"))?;
+  let failed = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"failed"))?;
+  let cancelled = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"cancelled"))?;
+  let duration = make_metric(&component, &"orchestra_workflow_duration_seconds", MetricKind.Histogram(seconds_buckets()), &no_labels)?;
+  let summon_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"summon"))?;
+  let queue_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"queue"))?;
+  let http_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"http"))?;
+  let process_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"process"))?;
+  let active = make_metric(&component, &"orchestra_active_runs", MetricKind.Gauge, &no_labels)?;
+  let dropped = make_metric(&component, &"orchestra_telemetry_dropped_total", MetricKind.Counter, &no_labels)?;
   return Some(Metrics {
     runs_succeeded: succeeded,
     runs_failed: failed,
@@ -322,15 +322,15 @@ fn encode_line(component: &String, ts: &String, level: Level, msg: &String, fiel
   ensures none
   effects none
 {
-  let with_fields = log_context(None, None, None, None, fields_json(fields));
-  match log_line(ts, component, level.clone(), msg, &with_fields) {
+  let with_fields = log_context(None, None, None, None, fields_json(&fields));
+  match log_line(&ts, &component, level.clone(), &msg, &with_fields) {
     Ok(line) => {
       return Some(line.ndjson());
     }
     Err(_) => {}
   }
   let bare = log_context(None, None, None, None, None);
-  return match log_line(ts, component, level, msg, &bare) {
+  return match log_line(&ts, &component, level, &msg, &bare) {
     Ok(line) => Some(line.ndjson()),
     Err(_) => None,
   };
@@ -355,20 +355,21 @@ pub fn emit_log(t: &mut Telemetry, now_ms: Int, level: Level, msg: &String, fiel
 {
   let ts = format_timestamp(now_ms);
   let component = t.component.clone();
-  let encoded = match encode_line(&component, &ts, level, msg, fields) {
-    Some(bytes) => bytes,
+  match encode_line(&component, &ts, level, &msg, &fields) {
+    Some(bytes) => {
+      if t.lines.len() >= t.max_lines || t.queued_bytes + bytes.byte_len() > t.max_bytes {
+        note_dropped(&mut t, 1);
+        return false;
+      }
+      t.queued_bytes = t.queued_bytes + bytes.byte_len();
+      t.lines.push(bytes);
+      return true;
+    }
     None => {
-      note_dropped(t, 1);
+      note_dropped(&mut t, 1);
       return false;
     }
-  };
-  if t.lines.len() >= t.max_lines || t.queued_bytes + encoded.byte_len() > t.max_bytes {
-    note_dropped(t, 1);
-    return false;
   }
-  t.queued_bytes = t.queued_bytes + encoded.byte_len();
-  t.lines.push(encoded);
-  return true;
 }
 
 pub fn pending_lines(t: &Telemetry) -> Int
@@ -404,7 +405,7 @@ fn append_metric_lines(batch: &mut Bytes, m: &Metric, ts: &String)
   ensures none
   effects none
 {
-  match m.snapshot(ts) {
+  match m.snapshot(&ts) {
     Ok(lines) => {
       let mut i = 0;
       while i < lines.len() {
@@ -443,26 +444,25 @@ pub fn build_batch(t: &Telemetry, now_ms: Int) -> Bytes
   while i < t.lines.len() {
     match t.lines.get(i) {
       Some(line) => {
-        batch.extend(line);
+        batch.extend(&line);
       }
       None => {}
     }
     i = i + 1;
   }
-  let m = &t.metrics;
-  append_metric_lines(&mut batch, &m.runs_succeeded, &ts);
-  append_metric_lines(&mut batch, &m.runs_failed, &ts);
-  append_metric_lines(&mut batch, &m.runs_cancelled, &ts);
-  append_metric_lines(&mut batch, &m.workflow_duration, &ts);
-  append_metric_lines(&mut batch, &m.step_summon, &ts);
-  append_metric_lines(&mut batch, &m.step_queue, &ts);
-  append_metric_lines(&mut batch, &m.step_http, &ts);
-  append_metric_lines(&mut batch, &m.step_process, &ts);
-  append_metric_lines(&mut batch, &m.active_runs, &ts);
-  append_metric_lines(&mut batch, &m.dropped_total, &ts);
+  append_metric_lines(&mut batch, &t.metrics.runs_succeeded, &ts);
+  append_metric_lines(&mut batch, &t.metrics.runs_failed, &ts);
+  append_metric_lines(&mut batch, &t.metrics.runs_cancelled, &ts);
+  append_metric_lines(&mut batch, &t.metrics.workflow_duration, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_summon, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_queue, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_http, &ts);
+  append_metric_lines(&mut batch, &t.metrics.step_process, &ts);
+  append_metric_lines(&mut batch, &t.metrics.active_runs, &ts);
+  append_metric_lines(&mut batch, &t.metrics.dropped_total, &ts);
   let mut j = 0;
-  while j < m.parts.len() {
-    match m.parts.get(j) {
+  while j < t.metrics.parts.len() {
+    match t.metrics.parts.get(j) {
       Some(part) => {
         append_metric_lines(&mut batch, &part.health, &ts);
         append_metric_lines(&mut batch, &part.restarts, &ts);
@@ -480,7 +480,7 @@ pub fn flush(t: &mut Telemetry, now_ms: Int, sink: fn(&Bytes) -> Bool) -> Bool
   ensures none
   effects of(sink)
 {
-  let batch = build_batch(t, now_ms);
+  let batch = build_batch(&t, now_ms);
   if !sink(&batch) {
     return false;
   }
@@ -574,27 +574,31 @@ pub fn set_component(t: &mut Telemetry, part: &String, healthy: Bool, restarts_t
   ensures none
   effects none
 {
-  let mut index = find_part(&t.metrics, part);
+  let mut index = find_part(&t.metrics, &part);
   if index < 0 {
     if t.metrics.parts.len() >= max_components() {
       return false;
     }
     let component = t.component.clone();
-    let labels = one_label(&"part", part);
-    let health = match make_metric(&component, &"orchestra_component_health", MetricKind.Gauge, &labels) {
-      Some(m) => m,
+    let labels = one_label(&"part", &part);
+    let opt_h = make_metric(&component, &"orchestra_component_health", MetricKind.Gauge, &labels);
+    let opt_r = make_metric(&component, &"orchestra_component_restarts_total", MetricKind.Counter, &labels);
+    match opt_h {
+      Some(h) => {
+        match opt_r {
+          Some(r) => {
+            t.metrics.parts.push(ComponentMetrics { part: part.clone(), health: h, restarts: r, last_restarts: 0 });
+            index = t.metrics.parts.len() - 1;
+          }
+          None => {
+            return false;
+          }
+        }
+      }
       None => {
         return false;
       }
-    };
-    let restarts = match make_metric(&component, &"orchestra_component_restarts_total", MetricKind.Counter, &labels) {
-      Some(m) => m,
-      None => {
-        return false;
-      }
-    };
-    t.metrics.parts.push(ComponentMetrics { part: part.clone(), health: health, restarts: restarts, last_restarts: 0 });
-    index = t.metrics.parts.len() - 1;
+    }
   }
   match t.metrics.parts.get_mut(index) {
     Some(entry) => {
