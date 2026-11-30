@@ -1,0 +1,431 @@
+module orchestra_process
+  targets server
+  trust none
+
+use container.error.ContainerError;
+use container.reconcile_loop.ModelRuntime;
+use container.reconcile_loop.StateStore;
+use container.reconcile_loop.TickReport;
+use container.reconcile_loop.load_restart_state_list;
+use container.reconcile_loop.model_instance_status;
+use container.reconcile_loop.new_model_runtime;
+use container.reconcile_loop.new_state_store;
+use container.reconcile_loop.put_workload;
+use container.reconcile_loop.reconcile_tick;
+use container.reconcile_state.HealthCheckSpec;
+use container.reconcile_state.new_policy_record;
+use container.reconciler.clamp_reconcile_interval;
+use container.reconciler.instance_id_for;
+use container.state.new_workload_record;
+use orchestra.Outcome;
+
+// ADR 0072 決定 1・3 (第3段): sigil-container の調整ループ (ADR 0053 P5-3) を使って部品プロセスの
+// 起動・停止・再起動・死活監視を指揮するプロセスマネージャー。
+//
+// 低レベルのコンテナ操作は持たない。望ましい状態 (レプリカ数 0 または 1 と再起動の方針) を
+// sigil-container の StateStore に宣言し、reconcile_tick を繰り返して収束させる。
+// 再起動の方針 (no / always / on_failure、回数上限、バックオフ) とヘルスチェックの判定も
+// sigil-container の宣言ポリシーにそのまま委ね、Baton 側に独自の再起動ロジックは置かない。
+// 時刻は呼び出し元が単調非減少のミリ秒で渡す (第1段の Run.poll と同じ流儀)。
+
+pub enum ProcessError {
+  UnknownComponent,
+  DuplicateComponent,
+  InvalidName,
+  Container(ContainerError),
+}
+
+pub enum ComponentState {
+  Stopped,
+  Running,
+  Backoff,
+  GaveUp,
+  Unhealthy,
+}
+
+pub struct Component {
+  name: String,
+  image_digest: String,
+  restart_kind: String,
+  max_retries: Int,
+  backoff_ms: Int,
+  health: HealthCheckSpec,
+  version: Int,
+  desired: Int,
+}
+
+pub struct ProcessManager {
+  store: StateStore,
+  runtime: ModelRuntime,
+  components: List<Component>,
+  last_ms: Int,
+}
+
+pub struct Supervision {
+  executed: Int,
+  failed: Int,
+  gave_up: List<String>,
+  unhealthy: List<String>,
+  errors: List<String>,
+}
+
+pub fn new_process_manager() -> ProcessManager
+  intent "空のプロセスマネージャーを作る"
+  requires none
+  ensures none
+  effects none
+{
+  return ProcessManager { store: new_state_store(), runtime: new_model_runtime(), components: List.new(), last_ms: 0 };
+}
+
+fn find_component(pm: &ProcessManager, name: &String) -> Int
+  intent "部品の添字を返す。無ければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < pm.components.len() {
+    match pm.components.get(i) {
+      Some(c) => {
+        if c.name == name {
+          return i;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
+fn declare(pm: &mut ProcessManager, c: &Component) -> Result<Bool, ProcessError>
+  intent "部品の望ましい状態を sigil-container へ宣言する"
+  requires none
+  ensures none
+  effects none
+{
+  let w = new_workload_record(c.name.clone(), c.image_digest.clone(), c.desired, c.version);
+  let p = new_policy_record(c.name.clone(), c.restart_kind.clone(), c.max_retries, c.backoff_ms, c.health.clone());
+  return match put_workload(&mut pm.store, &w, &p) {
+    Ok(_) => Ok(true),
+    Err(e) => Err(ProcessError.Container(e)),
+  };
+}
+
+pub fn register_component(pm: &mut ProcessManager, name: String, image_digest: String, restart_kind: String, max_retries: Int, backoff_ms: Int, health: HealthCheckSpec) -> Result<Bool, ProcessError>
+  intent "部品を停止状態で登録する。名前の重複と不正な方針は拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  if name.byte_len() == 0 {
+    return Err(ProcessError.InvalidName);
+  }
+  if find_component(&pm, &name) >= 0 {
+    return Err(ProcessError.DuplicateComponent);
+  }
+  let c = Component { name: name, image_digest: image_digest, restart_kind: restart_kind, max_retries: max_retries, backoff_ms: backoff_ms, health: health, version: 1, desired: 0 };
+  declare(&mut pm, &c)?;
+  pm.components.push(c);
+  return Ok(true);
+}
+
+fn set_desired(pm: &mut ProcessManager, name: &String, desired: Int) -> Result<Bool, ProcessError>
+  intent "部品のレプリカ数を変えて宣言し直す (版を進める)"
+  requires none
+  ensures none
+  effects none
+{
+  let idx = find_component(&pm, &name);
+  if idx < 0 {
+    return Err(ProcessError.UnknownComponent);
+  }
+  let mut next = List.new();
+  let mut i = 0;
+  while i < pm.components.len() {
+    match pm.components.get(i) {
+      Some(c) => {
+        if i == idx {
+          let updated = Component { name: c.name.clone(), image_digest: c.image_digest.clone(), restart_kind: c.restart_kind.clone(), max_retries: c.max_retries + 0, backoff_ms: c.backoff_ms + 0, health: c.health.clone(), version: c.version + 1, desired: desired };
+          declare(&mut pm, &updated)?;
+          next.push(updated);
+        } else {
+          next.push(Component { name: c.name.clone(), image_digest: c.image_digest.clone(), restart_kind: c.restart_kind.clone(), max_retries: c.max_retries + 0, backoff_ms: c.backoff_ms + 0, health: c.health.clone(), version: c.version + 0, desired: c.desired + 0 });
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  pm.components = next;
+  return Ok(true);
+}
+
+fn merge(total: &mut Supervision, one: &TickReport)
+  intent "1 回分の調整結果を集計へ足す"
+  requires none
+  ensures none
+  effects none
+{
+  total.executed = total.executed + one.executed;
+  total.failed = total.failed + one.failed;
+  let mut i = 0;
+  while i < one.gave_up.len() {
+    match one.gave_up.get(i) {
+      Some(s) => {
+        total.gave_up.push(s.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < one.unhealthy.len() {
+    match one.unhealthy.get(i) {
+      Some(s) => {
+        total.unhealthy.push(s.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < one.errors.len() {
+    match one.errors.get(i) {
+      Some(s) => {
+        total.errors.push(s.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+}
+
+pub fn supervise(pm: &mut ProcessManager, now_ms: Int) -> Result<Supervision, ProcessError>
+  intent "死活監視の 1 周: 観測と宣言の差を sigil-container の調整ループで埋める。時刻は巻き戻さない"
+  requires none
+  ensures none
+  effects none
+{
+  let at = if now_ms < pm.last_ms { pm.last_ms } else { now_ms };
+  pm.last_ms = at;
+  let mut total = Supervision { executed: 0, failed: 0, gave_up: List.new(), unhealthy: List.new(), errors: List.new() };
+  match reconcile_tick(&mut pm.store, &mut pm.runtime, at) {
+    Ok(report) => {
+      merge(&mut total, &report);
+    }
+    Err(e) => {
+      return Err(ProcessError.Container(e));
+    }
+  }
+  return Ok(total);
+}
+
+pub fn run_supervision_loop(pm: &mut ProcessManager, start_ms: Int, interval_ms: Int, ticks: Int) -> Result<Supervision, ProcessError>
+  intent "死活監視ループ: 間隔は sigil-container の許容範囲へ丸め、指定の周数だけ回して結果を集計する"
+  requires none
+  ensures none
+  effects none
+{
+  let step = clamp_reconcile_interval(interval_ms);
+  let mut total = Supervision { executed: 0, failed: 0, gave_up: List.new(), unhealthy: List.new(), errors: List.new() };
+  let mut n = 0;
+  let mut at = start_ms;
+  while n < ticks {
+    let one = supervise(&mut pm, at)?;
+    total.executed = total.executed + one.executed;
+    total.failed = total.failed + one.failed;
+    let mut i = 0;
+    while i < one.gave_up.len() {
+      total.gave_up.push(one.gave_up.get(i).unwrap_or(""));
+      i = i + 1;
+    }
+    i = 0;
+    while i < one.unhealthy.len() {
+      total.unhealthy.push(one.unhealthy.get(i).unwrap_or(""));
+      i = i + 1;
+    }
+    i = 0;
+    while i < one.errors.len() {
+      total.errors.push(one.errors.get(i).unwrap_or(""));
+      i = i + 1;
+    }
+    at = at + step;
+    n = n + 1;
+  }
+  return Ok(total);
+}
+
+pub fn start_component(pm: &mut ProcessManager, name: &String, now_ms: Int) -> Result<Bool, ProcessError>
+  intent "部品を起動する: レプリカ 1 を宣言し、調整を 1 周回す"
+  requires none
+  ensures none
+  effects none
+{
+  set_desired(&mut pm, &name, 1)?;
+  supervise(&mut pm, now_ms)?;
+  return Ok(true);
+}
+
+pub fn stop_component(pm: &mut ProcessManager, name: &String, now_ms: Int) -> Result<Bool, ProcessError>
+  intent "部品を停止する: レプリカ 0 を宣言し、調整を 1 周回す"
+  requires none
+  ensures none
+  effects none
+{
+  set_desired(&mut pm, &name, 0)?;
+  supervise(&mut pm, now_ms)?;
+  return Ok(true);
+}
+
+pub fn restart_component(pm: &mut ProcessManager, name: &String, now_ms: Int) -> Result<Bool, ProcessError>
+  intent "部品を再起動する: 停止を収束させてから起動を宣言し直す"
+  requires none
+  ensures none
+  effects none
+{
+  stop_component(&mut pm, &name, now_ms)?;
+  start_component(&mut pm, &name, now_ms)?;
+  return Ok(true);
+}
+
+pub fn restart_count(pm: &mut ProcessManager, name: &String) -> Int
+  intent "sigil-container が記録した自動再起動の回数を返す。記録が無ければ 0"
+  requires none
+  ensures none
+  effects none
+{
+  let id = instance_id_for(&name, 1);
+  match load_restart_state_list(&pm.store) {
+    Ok(states) => {
+      let mut i = 0;
+      while i < states.len() {
+        match states.get(i) {
+          Some(s) => {
+            if s.instance_id == id {
+              return s.restart_count + 0;
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    Err(_) => {}
+  }
+  return 0;
+}
+
+fn phase_of(pm: &ProcessManager, id: &String) -> String
+  intent "sigil-container が記録した再起動の局面を返す。記録が無ければ空"
+  requires none
+  ensures none
+  effects none
+{
+  match load_restart_state_list(&pm.store) {
+    Ok(states) => {
+      let mut i = 0;
+      while i < states.len() {
+        match states.get(i) {
+          Some(s) => {
+            if s.instance_id == id {
+              return s.phase.clone();
+            }
+          }
+          None => {}
+        }
+        i = i + 1;
+      }
+    }
+    Err(_) => {}
+  }
+  return "";
+}
+
+pub fn component_state(pm: &ProcessManager, name: &String) -> Result<ComponentState, ProcessError>
+  intent "部品の現在の状態を、実行環境の観測と再起動の記録から求める"
+  requires none
+  ensures none
+  effects none
+{
+  if find_component(&pm, &name) < 0 {
+    return Err(ProcessError.UnknownComponent);
+  }
+  let id = instance_id_for(&name, 1);
+  let phase = phase_of(&pm, &id);
+  if phase == "GaveUp" {
+    return Ok(ComponentState.GaveUp);
+  }
+  if phase == "Backoff" {
+    return Ok(ComponentState.Backoff);
+  }
+  let status = model_instance_status(&pm.runtime, &id);
+  if status == "running" {
+    return Ok(ComponentState.Running);
+  }
+  return Ok(ComponentState.Stopped);
+}
+
+pub fn state_name(state: &ComponentState) -> String
+  intent "状態の固定名を返す (ログ・メトリクスのラベル用の有限集合)"
+  requires none
+  ensures none
+  effects none
+{
+  return match state {
+    ComponentState.Stopped => "stopped",
+    ComponentState.Running => "running",
+    ComponentState.Backoff => "backoff",
+    ComponentState.GaveUp => "gave_up",
+    ComponentState.Unhealthy => "unhealthy",
+  };
+}
+
+fn status_json(name: &String, state: &ComponentState, restarts: Int) -> Bytes
+  intent "process ステップの出力 JSON を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = Bytes.new();
+  out.extend(&"{\"component\":\"".as_bytes());
+  out.extend(&name.as_bytes());
+  out.extend(&"\",\"state\":\"".as_bytes());
+  out.extend(&state_name(&state).as_bytes());
+  out.extend(&"\",\"restarts\":".as_bytes());
+  out.extend(&int_to_bytes(restarts));
+  out.extend(&"}".as_bytes());
+  return out;
+}
+
+pub fn run_process_step(pm: &mut ProcessManager, name: &String, operation: &String, now_ms: Int) -> Outcome
+  intent "target process のステップを実行する。未知の部品・操作は恒久失敗、sigil-container の失敗は一時失敗にする"
+  requires none
+  ensures none
+  effects none
+{
+  if find_component(&pm, &name) < 0 {
+    return Outcome.PermanentFailure;
+  }
+  let mut result = Ok(true);
+  if operation == "start" {
+    result = start_component(&mut pm, &name, now_ms);
+  } else if operation == "stop" {
+    result = stop_component(&mut pm, &name, now_ms);
+  } else if operation == "restart" {
+    result = restart_component(&mut pm, &name, now_ms);
+  } else if operation != "status" {
+    return Outcome.PermanentFailure;
+  }
+  match result {
+    Err(_) => {
+      return Outcome.TransientFailure;
+    }
+    Ok(_) => {}
+  }
+  return match component_state(&pm, &name) {
+    Ok(state) => Outcome.Success(status_json(&name, &state, restart_count(&mut pm, &name))),
+    Err(_) => Outcome.PermanentFailure,
+  };
+}
