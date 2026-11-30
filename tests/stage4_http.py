@@ -25,6 +25,7 @@ HOST = "127.0.0.1"
 KEY = bytes(range(32))
 VIEWER = "u" + "11" * 16
 OPERATOR = "u" + "22" * 16
+BODY_LIMIT = 524288
 COOKIE = "__Host-sigil_session=" + ("ab" * 32)
 
 
@@ -104,6 +105,43 @@ def request(port, path, headers=None, method="GET", data=None):
         return response.status, response.read().decode()
     finally:
         conn.close()
+
+
+def request_raw(port, path, headers, body):
+    conn = http.client.HTTPConnection(HOST, port, timeout=20)
+    try:
+        conn.request("POST", path, body=body, headers={**headers, "Content-Type": "application/json"})
+        response = conn.getresponse()
+        return response.status, response.read().decode()
+    finally:
+        conn.close()
+
+
+def padded_definition(workflow_id, size):
+    """A valid definition padded with trailing whitespace to exactly ``size`` bytes."""
+    text = json.dumps({
+        "workflow_id": workflow_id,
+        "steps": [{"step_id": "step", "target": {"type": "process", "name": "echo", "operation": "status"}}],
+    }, separators=(",", ":")).encode()
+    assert len(text) <= size
+    return text + b" " * (size - len(text))
+
+
+def exercise_body_limit(proxy, orchestra):
+    """Orchestra's own 512 KiB body limit (BODY_LIMIT) must hold at both HTTP entries.
+
+    sigix's request body limit is the std.http default (1 MiB), above Orchestra's, so a 512 KiB + 1 byte
+    request passes sigix and is refused by Orchestra. Orchestra answers 413 and closes without reading the
+    rest of the body; sigix, still writing the request upstream, reports that as 502.
+    """
+    operator = {"Authorization": bearer(OPERATOR)}
+    for label, port, rejected in (("direct", orchestra, (413,)), ("sigix", proxy, (413, 502))):
+        exact = request_raw(port, "/api/v1/workflows", operator, padded_definition(f"limit-{label}", BODY_LIMIT))
+        assert exact[0] == 201, (label, exact)
+        over = request_raw(port, "/api/v1/workflows", operator, padded_definition(f"over-{label}", BODY_LIMIT + 1))
+        assert over[0] in rejected, (label, over)
+        status, _ = request(port, f"/api/v1/workflows/over-{label}", operator)
+        assert status == 404, (label, status)
 
 
 def wait_for(probe, expected, timeout=20):
@@ -254,18 +292,21 @@ def exercise(proxy, orchestra, argus, fixture):
     assert json.loads(expect(200, "/api/v1/runs/cancel-me", viewer))["state"] == "cancelled"
     expect(200, "/api/v1/workflows/slow", operator, "PUT", slow_definition)
 
-    malicious = {
-        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "component": "test-source", "level": "INFO", "msg": "<script>test-source</script>",
-    }
-    conn = http.client.HTTPConnection(HOST, argus, timeout=10)
-    try:
-        conn.request("POST", "/ingest", body=(json.dumps(malicious) + "\n").encode())
-        response = conn.getresponse()
-        result = json.loads(response.read())
-        assert response.status == 200 and result["accepted"] == 1, result
-    finally:
-        conn.close()
+    def ingest_malicious():
+        malicious = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "component": "test-source", "level": "INFO", "msg": "<script>test-source</script>",
+        }
+        conn = http.client.HTTPConnection(HOST, argus, timeout=10)
+        try:
+            conn.request("POST", "/ingest", body=(json.dumps(malicious) + "\n").encode())
+            response = conn.getresponse()
+            result = json.loads(response.read())
+            assert response.status == 200 and result["accepted"] == 1, result
+        finally:
+            conn.close()
+
+    ingest_malicious()
     state = wait_for(
         lambda: json.loads(expect(200, "/api/v1/portal", viewer)),
         lambda data: data["metrics"] and data["metrics"]["samples"] > 0
@@ -274,7 +315,14 @@ def exercise(proxy, orchestra, argus, fixture):
     assert state["components"][0]["name"] == "echo"
     assert state["argus_components"]["components"]
     assert any(entry["msg"] == "run_succeeded" for entry in state["logs"]["logs"])
-    html = expect(200, "/dashboard", cookie)
+    # The dashboard lists only the newest 20 Argus logs, and Orchestra's own telemetry batches can arrive
+    # after the ingest above and push the entry out of that window. Ingest again until it is shown, so
+    # the escaping check does not depend on batch timing.
+    for _ in range(5):
+        html = expect(200, "/dashboard", cookie)
+        if "&lt;script&gt;test-source&lt;/script&gt;" in html:
+            break
+        ingest_malicious()
     assert "部品の死活状態（Argus）" in html and "実行中の Run（Argus 集計）" in html
     assert "&lt;script&gt;test-source&lt;/script&gt;" in html
     assert "<script>test-source</script>" not in html
@@ -375,6 +423,7 @@ def main(orchestra_binary, sigix_binary, argus_binary):
         stack.enter_context(service(sigix_binary, [f"[--config={config}]"], work))
         wait_for(lambda: request(proxy, "/"), lambda response: response[0] == 401)
         exercise(proxy, orchestra, argus, rune)
+        exercise_body_limit(proxy, orchestra)
         exercise_capacity(orchestra, rune)
 
 

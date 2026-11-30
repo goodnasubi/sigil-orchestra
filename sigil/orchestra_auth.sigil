@@ -107,7 +107,7 @@ pub fn role_name(role: &Role) -> String
   };
 }
 
-fn bearer_scheme(prefix: &Bytes) -> Bool
+pub fn bearer_scheme(prefix: &Bytes) -> Bool
   intent "Compare the scheme and its single space with 'Bearer ' ignoring ASCII case."
   requires none
   ensures none

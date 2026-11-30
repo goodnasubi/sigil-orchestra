@@ -38,6 +38,7 @@ use orchestra.StepProgress;
 use orchestra.StepState;
 use orchestra.Target;
 use orchestra.Workflow;
+use orchestra.definition_byte_limit;
 use orchestra.parse_workflow;
 
 pub enum OrchestraStoreError {
@@ -286,6 +287,78 @@ fn finish_tx(store: &mut OrchestraStore, tx: &mut Tx) -> Result<Bool, OrchestraS
   }
 }
 
+pub fn run_code_pending() -> Int
+  intent "Stored status code of a Run that has not dispatched."
+  requires none
+  ensures none
+  effects none
+{
+  return 0;
+}
+
+pub fn run_code_running() -> Int
+  intent "Stored status code of a Run in progress."
+  requires none
+  ensures none
+  effects none
+{
+  return 1;
+}
+
+pub fn run_code_succeeded() -> Int
+  intent "Stored status code of a Run that finished successfully (terminal)."
+  requires none
+  ensures none
+  effects none
+{
+  return 2;
+}
+
+pub fn run_code_failed() -> Int
+  intent "Stored status code of a Run that failed (terminal)."
+  requires none
+  ensures none
+  effects none
+{
+  return 3;
+}
+
+pub fn run_code_paused() -> Int
+  intent "Stored status code of a paused Run (live, not terminal)."
+  requires none
+  ensures none
+  effects none
+{
+  return 4;
+}
+
+pub fn run_code_cancelled() -> Int
+  intent "Stored status code of a cancelled Run (terminal)."
+  requires none
+  ensures none
+  effects none
+{
+  return 5;
+}
+
+pub fn is_terminal_code(code: Int) -> Bool
+  intent "Succeeded, Failed and Cancelled Runs are terminal; Paused is not."
+  requires none
+  ensures none
+  effects none
+{
+  return code == run_code_succeeded() || code == run_code_failed() || code == run_code_cancelled();
+}
+
+pub fn is_live_code(code: Int) -> Bool
+  intent "Pending, Running and Paused Runs hold a capacity slot and are recovered at startup."
+  requires none
+  ensures none
+  effects none
+{
+  return code == run_code_pending() || code == run_code_running() || code == run_code_paused();
+}
+
 // 永続化された状態コード（0 Pending、1 Running、2 Succeeded、3 Failed、4 Paused、5 Cancelled）。
 // 未知のコードは Corrupt として返し、終端（Failed）などへ黙って倒さない。呼び出し元ごとの扱い:
 //   write_workflow（置換）・resume_run・get_run_info: Corrupt を返す（置換は拒否して巻き戻し、PUT は 500）。
@@ -296,22 +369,22 @@ pub fn decode_run_state(val: Int) -> Result<RunState, OrchestraStoreError>
   ensures none
   effects none
 {
-  if val == 0 {
+  if val == run_code_pending() {
     return Ok(RunState.Pending);
   }
-  if val == 1 {
+  if val == run_code_running() {
     return Ok(RunState.Running);
   }
-  if val == 2 {
+  if val == run_code_succeeded() {
     return Ok(RunState.Succeeded);
   }
-  if val == 3 {
+  if val == run_code_failed() {
     return Ok(RunState.Failed);
   }
-  if val == 4 {
+  if val == run_code_paused() {
     return Ok(RunState.Paused);
   }
-  if val == 5 {
+  if val == run_code_cancelled() {
     return Ok(RunState.Cancelled);
   }
   return Err(OrchestraStoreError.Corrupt);
@@ -340,12 +413,12 @@ pub fn encode_run_state(st: &RunState) -> Int
   effects none
 {
   return match st {
-    RunState.Pending => 0,
-    RunState.Running => 1,
-    RunState.Succeeded => 2,
-    RunState.Failed => 3,
-    RunState.Paused => 4,
-    RunState.Cancelled => 5,
+    RunState.Pending => run_code_pending(),
+    RunState.Running => run_code_running(),
+    RunState.Succeeded => run_code_succeeded(),
+    RunState.Failed => run_code_failed(),
+    RunState.Paused => run_code_paused(),
+    RunState.Cancelled => run_code_cancelled(),
   };
 }
 
@@ -605,7 +678,7 @@ fn write_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &Byt
     return Err(OrchestraStoreError.Stopped);
   }
   let size = payload.byte_len();
-  if size > 524288 {
+  if size > definition_byte_limit() {
     return Err(OrchestraStoreError.Definition(DefinitionError.TooLarge));
   }
   let parsed = parse_workflow(&payload).map_err(|e| OrchestraStoreError.Definition(e))?;
@@ -1249,13 +1322,9 @@ pub fn find_live_runs(store: &mut OrchestraStore, include_pending: Bool) -> Resu
   while i < rows.len() {
     match rows.get(i) {
       Some(r) => {
-        match decode_run_state(int_at(&r, 2)?) {
-          Ok(run_state) => {
-            if !is_terminal_run_state(&run_state) && (include_pending || run_state == RunState.Running) {
-              running_ids.push(str_at(&r, 0)?);
-            }
-          }
-          Err(_) => {}
+        let st = int_at(&r, 2)?;
+        if st == run_code_running() || (include_pending && is_live_code(st)) {
+          running_ids.push(str_at(&r, 0)?);
         }
       }
       None => {}
@@ -1296,8 +1365,24 @@ fn delete_run_history(database: &Database, tx: &mut Tx, run_id: &String) -> Resu
   return rel_delete(&database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone())).map_err(|e| map_db_error(&e));
 }
 
-pub fn purge_expired_runs(store: &mut OrchestraStore, now_ms: Int, after: &Option<String>) -> Result<Option<String>, OrchestraStoreError>
-  intent "Purge one bounded page of runs terminal for at least 30 days and return the continuation key."
+// 掃引 1 ページの結果。next が None なら掃引は終わり。failed は削除に失敗して飛ばした Run の数（次の掃引で再試行する）。
+pub struct PurgePage {
+  next: Option<String>,
+  purged: Int,
+  failed: Int,
+}
+
+pub fn empty_purge_page() -> PurgePage
+  intent "A sweep page that removed nothing and ends the sweep."
+  requires none
+  ensures none
+  effects none
+{
+  return PurgePage { next: None, purged: 0, failed: 0 };
+}
+
+pub fn purge_expired_runs(store: &mut OrchestraStore, now_ms: Int, after: &Option<String>) -> Result<PurgePage, OrchestraStoreError>
+  intent "Purge one bounded page of runs terminal for at least 30 days; a Run whose deletion fails is skipped and counted, not fatal to the sweep."
   requires none
   ensures none
   effects fs
@@ -1317,6 +1402,8 @@ pub fn purge_expired_runs(store: &mut OrchestraStore, now_ms: Int, after: &Optio
   let rows = scanned.map_err(|e| map_db_error(&e))?;
   let mut i = 0;
   let mut last_id = None;
+  let mut purged = 0;
+  let mut failed = 0;
   while i < rows.len() {
     let row = rows.get(i).map(|value| value.clone()).ok_or(OrchestraStoreError.Corrupt)?;
     let id = str_at(&row, 0)?;
@@ -1326,15 +1413,25 @@ pub fn purge_expired_runs(store: &mut OrchestraStore, now_ms: Int, after: &Optio
       Some(previous) => id == previous,
       None => false,
     };
-    if !at_cursor && (status == 2 || status == 3 || status == 5) && updated <= cutoff {
+    if !at_cursor && is_terminal_code(status) && updated <= cutoff {
       let mut deletion = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
       match delete_run_history(&store.database, &mut deletion, &id) {
         Ok(_) => {
-          finish_tx(&mut store, &mut deletion)?;
+          match finish_tx(&mut store, &mut deletion) {
+            Ok(_) => {
+              purged = purged + 1;
+            }
+            Err(error) => {
+              if store.stopped {
+                return Err(error);
+              }
+              failed = failed + 1;
+            }
+          }
         }
-        Err(error) => {
+        Err(_) => {
           let _ = tx_rollback(&mut deletion, &mut store.database);
-          return Err(error);
+          failed = failed + 1;
         }
       }
     }
@@ -1342,9 +1439,9 @@ pub fn purge_expired_runs(store: &mut OrchestraStore, now_ms: Int, after: &Optio
     i = i + 1;
   }
   if rows.len() == page_size {
-    return Ok(last_id);
+    return Ok(PurgePage { next: last_id, purged: purged, failed: failed });
   }
-  return Ok(None);
+  return Ok(PurgePage { next: None, purged: purged, failed: failed });
 }
 
 pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> Result<Run, OrchestraStoreError>

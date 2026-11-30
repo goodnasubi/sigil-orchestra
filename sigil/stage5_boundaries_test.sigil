@@ -9,6 +9,10 @@ use orchestra.Run;
 use orchestra.RunState;
 use orchestra.StepState;
 use orchestra.parse_workflow;
+use orchestra_auth.bearer_scheme;
+use orchestra_auth.session_id_from_cookie;
+use orchestra_portal.json_extract_string;
+use orchestra_portal.path_sub;
 
 fn pad(bytes: &mut Bytes, size: Int)
   intent "Fill a JSON document to an exact byte length with trailing whitespace."
@@ -182,44 +186,152 @@ fn outputs() -> Result<Bool, DefinitionError>
   return Ok(stops_at_limit(&mut rejected_total, 4, 1048576));
 }
 
-pub fn workflow_fuzz_digest() -> Int
-  intent "Summarize workflow parser results for a reproducible smoke corpus of byte mutations."
+fn mutate(seed: &Bytes, word: Int, index: Int) -> Bytes
+  intent "Delete, replace, or insert one byte of a seed at a pseudo-random offset."
   requires none
   ensures none
   effects none
 {
-  let seed = workflow_json(2);
+  let offset = word % seed.byte_len();
+  let mut mutated = seed.slice(0, offset).unwrap_or(Bytes.new());
+  if index % 3 != 0 {
+    mutated.push(word / 256 % 256);
+  }
+  if index % 3 != 1 {
+    mutated.extend(&seed.slice(offset + 1, seed.byte_len()).unwrap_or(Bytes.new()));
+  }
+  return mutated;
+}
+
+fn dependency_json(a_deps: &String, b_deps: &String) -> Bytes
+  intent "A definition whose steps depend on each other, so the corpus can reach the dependency errors."
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = "{\"workflow_id\":\"dep\",\"steps\":[{\"step_id\":\"a\",".as_bytes();
+  bytes.extend(&a_deps.as_bytes());
+  bytes.extend(&"\"target\":{\"type\":\"queue\",\"name\":\"q\"}},{\"step_id\":\"b\",".as_bytes());
+  bytes.extend(&b_deps.as_bytes());
+  bytes.extend(&"\"target\":{\"type\":\"queue\",\"name\":\"q\"}},{\"step_id\":\"c\",\"depends_on\":[\"a\",\"b\"],\"target\":{\"type\":\"queue\",\"name\":\"q\"}}]}".as_bytes());
+  return bytes;
+}
+
+fn workflow_code(payload: &Bytes) -> Int
+  intent "Map one parse result onto a distinct small code."
+  requires none
+  ensures none
+  effects none
+{
+  return match parse_workflow(&payload) {
+    Ok(workflow) => workflow.step_count(),
+    Err(DefinitionError.TooLarge) => 65,
+    Err(DefinitionError.InvalidJson) => 66,
+    Err(DefinitionError.InvalidSchema) => 67,
+    Err(DefinitionError.TooManySteps) => 68,
+    Err(DefinitionError.DuplicateStep) => 69,
+    Err(DefinitionError.UnknownDependency) => 70,
+    Err(DefinitionError.DuplicateDependency) => 71,
+    Err(DefinitionError.Cycle) => 72,
+  };
+}
+
+fn flag_bytes(keep: Bool, seed: &Bytes, word: Int, index: Int) -> Bytes
+  intent "Return the seed unchanged, or a mutation of it."
+  requires none
+  ensures none
+  effects none
+{
+  return match keep {
+    true => seed.clone(),
+    false => mutate(&seed, word, index),
+  };
+}
+
+fn flag(condition: Bool, yes: Int, no: Int) -> Int
+  intent "Choose between two codes."
+  requires none
+  ensures none
+  effects none
+{
+  return match condition {
+    true => yes,
+    false => no,
+  };
+}
+
+fn fold(digest: Int, code: Int) -> Int
+  intent "Fold one result code into the running digest."
+  requires none
+  ensures none
+  effects none
+{
+  return (digest * 257 + code) % 1000003;
+}
+
+// 1 件目: ダイジェスト。2〜4 件目: 到達した符号（Cycle=72、UnknownDependency=70、DuplicateDependency=71）の件数。
+fn workflow_fuzz() -> List<Int>
+  intent "Run a reproducible smoke corpus of byte mutations over the parsers that read untrusted bytes."
+  requires none
+  ensures none
+  effects none
+{
   let mut random_word = 7291;
   let mut digest = 0;
+  let mut cycles = 0;
+  let mut unknown = 0;
+  let mut duplicate_dependency = 0;
   let mut index = 0;
   while index < 128 {
     random_word = (random_word * 25173 + 13849) % 65536;
-    let offset = random_word % seed.byte_len();
-    let mut mutated = seed.slice(0, offset).unwrap_or(Bytes.new());
-    if index % 3 != 0 {
-      mutated.push(random_word / 256 % 256);
-    }
-    if index % 3 != 1 {
-      mutated.extend(&seed.slice(offset + 1, seed.byte_len()).unwrap_or(Bytes.new()));
-    }
-    let outcome_code = match parse_workflow(&mutated) {
-      Ok(workflow) => workflow.step_count(),
-      Err(DefinitionError.TooLarge) => 65,
-      Err(DefinitionError.InvalidJson) => 66,
-      Err(DefinitionError.InvalidSchema) => 67,
-      Err(DefinitionError.TooManySteps) => 68,
-      Err(DefinitionError.DuplicateStep) => 69,
-      Err(DefinitionError.UnknownDependency) => 70,
-      Err(DefinitionError.DuplicateDependency) => 71,
-      Err(DefinitionError.Cycle) => 72,
+    let plain = workflow_code(&mutate(&workflow_json(2), random_word, index));
+    let variant = index % 3;
+    let seed_bytes = match variant {
+      0 => dependency_json(&"", &""),
+      1 => dependency_json(&"\"depends_on\":[\"c\"],", &""),
+      _ => dependency_json(&"", &"\"depends_on\":[\"z\"],"),
     };
-    if outcome_code < 1 || outcome_code > 72 {
-      return 0 - index - 1;
+    // 先頭の 3 件は変異させない種そのもの（循環・未定義の依存先に必ず到達する）、以降は変異させた種。
+    let dependent = workflow_code(&flag_bytes(index < 3, &seed_bytes, random_word, index));
+    if plain < 1 || plain > 72 || dependent < 1 || dependent > 72 {
+      return List.new();
     }
-    digest = (digest * 257 + outcome_code) % 1000003;
+    cycles = cycles + flag(dependent == 72, 1, 0);
+    unknown = unknown + flag(dependent == 70, 1, 0);
+    duplicate_dependency = duplicate_dependency + flag(dependent == 71, 1, 0);
+    digest = fold(fold(digest, plain), dependent);
+
+    let cookie = "__Host-sigil_session=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; theme=dark".as_bytes();
+    digest = fold(digest, flag(session_id_from_cookie(&mutate(&cookie, random_word, index)).is_some(), 1, 2));
+    digest = fold(digest, flag(bearer_scheme(&mutate(&"Bearer ".as_bytes(), random_word, index)), 3, 4));
+    let path = "/api/v1/runs/run-1/cancel".clone();
+    digest = fold(digest, path_sub(&path, random_word % 30, random_word / 30 % 30).byte_len() + 5);
+    let body = "{\"workflow_id\":\"w\",\"run_id\":\"r1\"}".as_bytes();
+    digest = fold(digest, match json_extract_string(&mutate(&body, random_word, index), &"run_id") {
+      Some(value) => value.byte_len() % 97 + 6,
+      None => 104,
+    });
     index = index + 1;
   }
-  return digest;
+  let mut summary = List.new();
+  summary.push(digest);
+  summary.push(cycles);
+  summary.push(unknown);
+  summary.push(duplicate_dependency);
+  return summary;
+}
+
+pub fn workflow_fuzz_digest() -> Int
+  intent "The digest of the reproducible mutation corpus, or a negative number when a result code left its range."
+  requires none
+  ensures none
+  effects none
+{
+  let summary = workflow_fuzz();
+  return match summary.get(0) {
+    Some(value) => value + 0,
+    None => 0 - 1,
+  };
 }
 
 pub fn main() -> Int
@@ -233,6 +345,22 @@ pub fn main() -> Int
   }
   if !outputs().unwrap_or(false) {
     return 2;
+  }
+  let fuzz = workflow_fuzz();
+  if fuzz.len() != 4 {
+    return 3;
+  }
+  // 依存関係を持つ種から、循環と未定義の依存先の両方に到達する。
+  let cycles = match fuzz.get(1) {
+    Some(count) => count + 0,
+    None => 0,
+  };
+  let unknown = match fuzz.get(2) {
+    Some(count) => count + 0,
+    None => 0,
+  };
+  if cycles < 1 || unknown < 1 {
+    return 4;
   }
   return 0;
 }

@@ -7,6 +7,7 @@ use herald_client.connect;
 use herald_wire.Leased;
 use orchestra.Outcome;
 use orchestra.Target;
+use orchestra.definition_byte_limit;
 use orchestra.valid_identifier;
 use orchestra_auth.AuthConfig;
 use orchestra_auth.Role;
@@ -30,6 +31,7 @@ use orchestra_portal.new_orchestra_portal;
 use orchestra_portal.next_work;
 use orchestra_portal.purge_history;
 use orchestra_portal.recover_runs;
+use orchestra_portal.report_purge_sweep;
 use orchestra_portal.report_worker_error;
 use orchestra_portal.supervise_components;
 use orchestra_portal.telemetry_batch;
@@ -437,12 +439,17 @@ fn run_history_maintenance(shared: &SyncShared<Lock<OrchestraPortal>>)
     let sweep_time = now_ms();
     let mut after = None;
     let mut paging = true;
+    let mut purged = 0;
+    let mut failed = 0;
     while paging {
       let lock = shared.borrow();
       match lock.acquire() {
         Ok(guard) => {
           let mut held = guard;
-          after = purge_history(held.get_mut(), sweep_time, &after);
+          let page = purge_history(held.get_mut(), sweep_time, &after);
+          purged = purged + page.purged;
+          failed = failed + page.failed;
+          after = page.next;
         }
         Err(_) => {
           after = None;
@@ -452,6 +459,14 @@ fn run_history_maintenance(shared: &SyncShared<Lock<OrchestraPortal>>)
       if paging {
         task.sleep(100);
       }
+    }
+    let report_lock = shared.borrow();
+    match report_lock.acquire() {
+      Ok(guard) => {
+        let mut held = guard;
+        report_purge_sweep(held.get_mut(), sweep_time, purged, failed);
+      }
+      Err(_) => {}
     }
     task.sleep(3600000);
   }
@@ -493,9 +508,9 @@ fn serve(portal: OrchestraPortal, listener: &TcpListener, config: WorkerConfig, 
       match listener.accept() {
         Ok(stream) => {
           slot.start(Connection { shared: shared.clone(), auth: auth.clone(), rune_port: rune_port, argus_port: config.argus_port, conn: http.conn(stream) }, |data| {
-            http.serve_conn(&data.conn, &http.default_limits().with_body(524288), |request| handle_orchestra_http(data.shared.borrow(), data.auth.borrow(), &request, now_ms(), data.rune_port, data.argus_port));
+            http.serve_conn(&data.conn, &http.default_limits().with_body(definition_byte_limit()), |request| handle_orchestra_http(data.shared.borrow(), data.auth.borrow(), &request, now_ms(), data.rune_port, data.argus_port));
           }, |data| {
-            http.abort_conn(data.conn, &http.default_limits().with_body(524288));
+            http.abort_conn(data.conn, &http.default_limits().with_body(definition_byte_limit()));
           });
         }
         Err(_) => {

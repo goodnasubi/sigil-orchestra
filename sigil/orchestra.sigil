@@ -332,13 +332,22 @@ fn resolve(steps: &List<Step>, ids: &List<String>) -> Result<List<Step>, Definit
   return Ok(ordered);
 }
 
+pub fn definition_byte_limit() -> Int
+  intent "The largest accepted workflow definition and HTTP request body, in bytes (512 KiB)."
+  requires none
+  ensures none
+  effects none
+{
+  return 524288;
+}
+
 pub fn parse_workflow(payload: &Bytes) -> Result<Workflow, DefinitionError>
   intent "Enforce the byte limit, JSON shape, and DAG integrity."
   requires none
   ensures none
   effects none
 {
-  if payload.byte_len() > 524288 {
+  if payload.byte_len() > definition_byte_limit() {
     return Err(DefinitionError.TooLarge);
   }
   let document = json.parse(&payload).map_err(|ignored| DefinitionError.InvalidJson)?;

@@ -1,0 +1,86 @@
+module stage5_capacity_test
+  targets server
+  trust none
+
+use orchestra.RunState;
+use orchestra.parse_workflow;
+use orchestra_persistence.close_orchestra_store;
+use orchestra_persistence.create_run;
+use orchestra_persistence.open_orchestra_store;
+use orchestra_persistence.poll_run;
+use orchestra_persistence.save_workflow;
+use orchestra_portal.accepts_new_run;
+use orchestra_portal.new_orchestra_portal;
+use orchestra_portal.recover_runs;
+use orchestra_portal.run_capacity;
+use orchestra_process.new_process_manager;
+use orchestra_telemetry.new_telemetry;
+
+fn test_restored_runs(path: &String) -> Result<Bool, Int>
+  intent "More than the capacity of live runs restored at startup all resume, and only new acceptance is rejected."
+  requires none
+  ensures none
+  effects fs
+{
+  let db_id = "orchestra-store!".as_bytes();
+  let definition = "{\"workflow_id\":\"capacity\",\"steps\":[{\"step_id\":\"only\",\"target\":{\"type\":\"queue\",\"name\":\"q\"}}]}".as_bytes();
+  let workflow = parse_workflow(&definition).map_err(|e| 1)?;
+  let mut store = open_orchestra_store(path.clone(), db_id.clone()).map_err(|e| 2)?;
+  save_workflow(&mut store, &workflow, &definition, 100).map_err(|e| 3)?;
+  let total = run_capacity() + 4;
+  let mut i = 0;
+  while i < total {
+    let mut id = "restored-".as_bytes();
+    id.push(48 + i / 10);
+    id.push(48 + i % 10);
+    let name = id.to_string_utf8().unwrap_or("restored");
+    create_run(&mut store, &name, &workflow, 100).map_err(|e| 4)?;
+    i = i + 1;
+  }
+  close_orchestra_store(store).map_err(|e| 5)?;
+
+  let reopened = open_orchestra_store(path.clone(), db_id.clone()).map_err(|e| 6)?;
+  let telemetry = new_telemetry(128, 262144).ok_or(7)?;
+  let mut portal = new_orchestra_portal(reopened, new_process_manager(), telemetry);
+  recover_runs(&mut portal, 1000).map_err(|e| 8)?;
+  // 復旧は上限を適用せず、17 件目以降も含めて全て再開する。新規受付だけが拒否される。
+  if portal.runs.len() != total {
+    return Err(9);
+  }
+  if accepts_new_run(&portal) {
+    return Err(10);
+  }
+  // 復旧した Run は上限と無関係に進行する。
+  let mut dispatched = 0;
+  let mut index = 0;
+  while index < portal.runs.len() {
+    let mut run = portal.runs.get(index).map(|r| r.clone()).ok_or(11)?;
+    match poll_run(&mut portal.store, &mut run, 2000).map_err(|e| 12)? {
+      Some(_) => {
+        dispatched = dispatched + 1;
+      }
+      None => {}
+    }
+    if run.status() != RunState.Running {
+      return Err(13);
+    }
+    index = index + 1;
+  }
+  if dispatched != total {
+    return Err(14);
+  }
+  return Ok(true);
+}
+
+pub fn main() -> Int
+  intent "Run the restored-run capacity test."
+  requires none
+  ensures none
+  effects env, fs
+{
+  let path = env.get(&"ORCHESTRA_TEST_DB").unwrap_or("/tmp/orchestra_capacity_test");
+  return match test_restored_runs(&path) {
+    Ok(_) => 0,
+    Err(code) => code,
+  };
+}
