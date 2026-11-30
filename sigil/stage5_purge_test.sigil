@@ -31,6 +31,7 @@ use orchestra_persistence.open_orchestra_store;
 use orchestra_persistence.poll_run;
 use orchestra_persistence.purge_expired_runs;
 use orchestra_persistence.resume_run;
+use orchestra_persistence.run_code_paused;
 use orchestra_persistence.save_workflow;
 
 fn checked<T, E>(outcome: Result<T, E>, code: Int) -> Result<T, Int>
@@ -90,7 +91,7 @@ fn set_paused_fixture(path: &String, db_id: &Bytes) -> Result<Bool, Int>
   let mut i = 0;
   while i < stored.len() {
     if i == 2 {
-      row.push(Value.IntVal(4));
+      row.push(Value.IntVal(run_code_paused()));
     } else {
       match stored.get(i) {
         Some(value) => {
@@ -109,20 +110,55 @@ fn set_paused_fixture(path: &String, db_id: &Bytes) -> Result<Bool, Int>
   return Ok(true);
 }
 
-fn sweep(store: &mut OrchestraStore, now: Int) -> Result<Bool, Int>
-  intent "Walk every pagination cursor at a fixed test time."
+fn set_output_size_fixture(path: &String, db_id: &Bytes, run_id: &String, size: Value) -> Result<Bool, Int>
+  intent "Rewrite the stored output size of the first step of one run so that its history deletion fails or recovers."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut database = checked(open_database(path.clone(), db_id.clone()), 121)?;
+  let mut tx = checked(begin_tx(&mut database), 122)?;
+  let mut key = Bytes.new();
+  key.extend(&run_id.as_bytes());
+  key.push(58);
+  key.push_u32_be(0);
+  let stored = checked(rel_get(&database, &mut tx, &"orch_run_steps", &Value.BytesVal(key)), 123)?.ok_or(124)?;
+  let mut touched = 0;
+  let mut row = List.new();
+  let mut column = 0;
+  while column < stored.len() {
+    if column == 6 {
+      row.push(size.clone());
+    } else {
+      row.push(stored.get(column).map(|value| value.clone()).ok_or(125)?);
+    }
+    column = column + 1;
+  }
+  checked(rel_replace(&database, &mut tx, &"orch_run_steps", &row), 126)?;
+  touched = touched + 1;
+  expect(touched == 1, 127)?;
+  checked(tx_commit(&mut tx, &mut database), 128)?;
+  checked(close_database(database), 129)?;
+  return Ok(true);
+}
+
+fn sweep(store: &mut OrchestraStore, now: Int) -> Result<Int, Int>
+  intent "Walk every pagination cursor at a fixed test time and return the number of runs that could not be removed."
   requires none
   ensures none
   effects fs
 {
   let mut after = None;
   let mut pages = 0;
+  let mut failed = 0;
   while true {
-    after = checked(purge_expired_runs(&mut store, now, &after), 31)?;
+    let page = checked(purge_expired_runs(&mut store, now, &after), 31)?;
+    failed = failed + page.failed;
+    after = page.next;
     pages = pages + 1;
     if after.is_none() {
       expect(pages > 1, 32)?;
-      return Ok(true);
+      return Ok(failed);
     }
     expect(pages < 6, 33)?;
   }
@@ -208,6 +244,16 @@ fn test_purge(path: &String) -> Result<Bool, Int>
   seed_terminal(&mut store, &workflow, &"failed", RunState.Failed, 1000, &output)?;
   seed_terminal(&mut store, &workflow, &"cancelled", RunState.Cancelled, 1000, &output)?;
   seed_terminal(&mut store, &workflow, &"older", RunState.Succeeded, 999, &output)?;
+  // キー長の上限（1024 byte）に収まる長い ID。出力チャンクのキーだけが上限を超えるため、出力サイズを書き換えると削除が失敗する。
+  let mut poison_bytes = "poison-".as_bytes();
+  while poison_bytes.byte_len() < 1010 {
+    poison_bytes.push(120);
+  }
+  let poison = poison_bytes.to_string_utf8().unwrap_or("poison");
+  let mut broken = checked(create_run(&mut store, &poison, &workflow, 100), 131)?;
+  expect(checked(poll_run(&mut store, &mut broken, 200), 132)?.is_some(), 133)?;
+  checked(complete_step(&mut store, &mut broken, 0, 1, Outcome.PermanentFailure, 999), 134)?;
+  expect(broken.status() == RunState.Failed, 135)?;
 
   checked(create_run(&mut store, &"pending", &workflow, 100), 54)?;
   let mut running = checked(create_run(&mut store, &"running", &workflow, 100), 55)?;
@@ -222,10 +268,12 @@ fn test_purge(path: &String) -> Result<Bool, Int>
   checked(create_run(&mut store, &"pending-g", &workflow, 100), 65)?;
   checked(close_orchestra_store(store), 66)?;
   set_paused_fixture(&path, &db_id)?;
+  set_output_size_fixture(&path, &db_id, &poison, Value.IntVal(9000))?;
 
   let mut history = checked(open_orchestra_store(path.clone(), db_id.clone()), 67)?;
   check_live_states(&mut history)?;
-  sweep(&mut history, 2592000999)?;
+  // 削除に失敗する Run が 1 件あっても掃引は止まらず、他の Run は消え、失敗した Run だけが残って数えられる。
+  expect(sweep(&mut history, 2592000999)? == 1, 111)?;
   expect(checked(get_run_info(&mut history, &"succeeded"), 68)?.run_status() == RunState.Succeeded, 69)?;
   expect(checked(get_run_info(&mut history, &"failed"), 70)?.run_status() == RunState.Failed, 71)?;
   expect(checked(get_run_info(&mut history, &"cancelled"), 72)?.run_status() == RunState.Cancelled, 73)?;
@@ -233,8 +281,9 @@ fn test_purge(path: &String) -> Result<Bool, Int>
   expect(checked(get_step_output(&mut history, &"failed", 0), 76)? == Some(output.clone()), 77)?;
   expect(checked(get_step_output(&mut history, &"cancelled", 0), 78)? == Some(output), 79)?;
   expect(not_found(get_run_info(&mut history, &"older")), 80)?;
+  expect(checked(get_run_info(&mut history, &poison), 112)?.run_status() == RunState.Failed, 113)?;
 
-  sweep(&mut history, 2592001000)?;
+  expect(sweep(&mut history, 2592001000)? == 1, 114)?;
   expect(not_found(get_run_info(&mut history, &"succeeded")), 81)?;
   expect(not_found(get_run_info(&mut history, &"failed")), 82)?;
   expect(not_found(get_run_info(&mut history, &"cancelled")), 83)?;
@@ -243,8 +292,13 @@ fn test_purge(path: &String) -> Result<Bool, Int>
   expect(checked(get_run_info(&mut history, &"paused"), 88)?.run_status() == RunState.Paused, 89)?;
   let saved = checked(load_workflow(&mut history, &"purge"), 90)?;
   expect(saved.definition_json() == Ok(definition), 91)?;
-  sweep(&mut history, 2592001000)?;
+  // 壊れた行を直すと、次の掃引で残っていた Run も消える。
   checked(close_orchestra_store(history), 92)?;
+  set_output_size_fixture(&path, &db_id, &poison, Value.IntVal(0))?;
+  let mut repaired = checked(open_orchestra_store(path.clone(), db_id.clone()), 115)?;
+  expect(sweep(&mut repaired, 2592001000)? == 0, 116)?;
+  expect(not_found(get_run_info(&mut repaired, &poison)), 117)?;
+  checked(close_orchestra_store(repaired), 118)?;
   return check_relations(&path, &db_id);
 }
 

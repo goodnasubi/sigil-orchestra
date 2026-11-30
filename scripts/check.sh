@@ -146,7 +146,15 @@ if [[ $purge_case != 0 ]]; then
   printf 'Stage 5 history purge test failed with case %s.\n' "$purge_case" >&2
   exit 1
 fi
-printf 'Stage 5 resource boundary and history purge tests passed.\n'
+
+"$sigil" check --root "$stage_root" "$stage_root/stage5_capacity_test.sigil"
+"$sigil" build --root "$stage_root" "$stage_root/stage5_capacity_test.sigil" main -o "$scratch/stage5-capacity"
+capacity_case=$(ORCHESTRA_TEST_DB="$scratch/stage5_capacity_db" "$scratch/stage5-capacity" | tail -n 1)
+if [[ $capacity_case != 0 ]]; then
+  printf 'Stage 5 restored-run capacity test failed with case %s.\n' "$capacity_case" >&2
+  exit 1
+fi
+printf 'Stage 5 resource boundary, restored-run capacity and history purge tests passed.\n'
 
 # Short, seed-fixed parser mutation run for ADR 0020 G2.
 "$sigil" build --root "$stage_root" "$stage_root/stage5_boundaries_test.sigil" workflow_fuzz_digest -o "$scratch/stage5-fuzz"
@@ -156,4 +164,9 @@ if [[ ! $fuzz_native =~ ^[0-9]+$ || $fuzz_native != "$fuzz_evaluator" ]]; then
   printf 'Stage 5 workflow fuzz seed 7291 failed: evaluator=%s native=%s.\n' "$fuzz_evaluator" "$fuzz_native" >&2
   exit 1
 fi
-printf 'Stage 5 workflow fuzz passed in the SIR evaluator and native executable.\n'
+fuzz_golden=$(tr -d '[:space:]' < "$repo_root/docs/fuzz-golden-digest.txt")
+if [[ $fuzz_native != "$fuzz_golden" ]]; then
+  printf 'Stage 5 fuzz digest changed: golden=%s actual=%s. Review the parser change, then update docs/fuzz-golden-digest.txt.\n' "$fuzz_golden" "$fuzz_native" >&2
+  exit 1
+fi
+printf 'Stage 5 workflow fuzz passed in the SIR evaluator and native executable and matches the golden digest.\n'

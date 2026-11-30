@@ -20,9 +20,11 @@ use orchestra_auth.authorize;
 use orchestra_auth.session_id_from_cookie;
 use orchestra_persistence.OrchestraStore;
 use orchestra_persistence.OrchestraStoreError;
+use orchestra_persistence.PurgePage;
 use orchestra_persistence.cancel_run;
 use orchestra_persistence.complete_step_with_elapsed;
 use orchestra_persistence.create_run;
+use orchestra_persistence.empty_purge_page;
 use orchestra_persistence.find_live_runs;
 use orchestra_persistence.get_run_info;
 use orchestra_persistence.load_workflow;
@@ -47,6 +49,7 @@ use orchestra_telemetry.TelemetryBatch;
 use orchestra_telemetry.acknowledge;
 use orchestra_telemetry.decimal_text;
 use orchestra_telemetry.emit_log;
+use orchestra_telemetry.field;
 use orchestra_telemetry.observe_run_finished;
 use orchestra_telemetry.observe_step;
 use orchestra_telemetry.set_active_runs;
@@ -62,6 +65,24 @@ pub struct OrchestraPortal {
   telemetry: Telemetry,
   runs: List<Run>,
   next_run: Int,
+}
+
+pub fn run_capacity() -> Int
+  intent "The number of nonterminal runs the portal accepts at once; restored runs are not subject to it."
+  requires none
+  ensures none
+  effects none
+{
+  return 16;
+}
+
+pub fn accepts_new_run(portal: &OrchestraPortal) -> Bool
+  intent "Whether another run may be accepted; only new acceptance is limited, runs restored at startup always continue."
+  requires none
+  ensures none
+  effects none
+{
+  return portal.runs.len() < run_capacity();
 }
 
 pub fn new_orchestra_portal(store: OrchestraStore, pm: ProcessManager, telemetry: Telemetry) -> OrchestraPortal
@@ -116,7 +137,7 @@ fn ends_with(haystack: &String, suffix: &String) -> Bool
   return true;
 }
 
-fn path_sub(path: &String, prefix_len: Int, suffix_len: Int) -> String
+pub fn path_sub(path: &String, prefix_len: Int, suffix_len: Int) -> String
   intent "Extract substring by prefix and suffix length."
   requires none
   ensures none
@@ -131,7 +152,7 @@ fn path_sub(path: &String, prefix_len: Int, suffix_len: Int) -> String
   return slice.to_string_utf8().unwrap_or("");
 }
 
-fn json_extract_string(payload: &Bytes, field_key: &String) -> Option<String>
+pub fn json_extract_string(payload: &Bytes, field_key: &String) -> Option<String>
   intent "Extract a string field value from simple JSON object."
   requires none
   ensures none
@@ -544,7 +565,7 @@ fn handle_api_http(portal: &mut OrchestraPortal, auth: &AuthConfig, subject: &St
           }
           match load_workflow(&mut portal.store, &wf_id) {
             Ok(wf) => {
-              if portal.runs.len() >= 16 {
+              if !accepts_new_run(&portal) {
                 return match get_run_info(&mut portal.store, &run_id) {
                   Ok(_) => json_response(409, "{\"error\":\"duplicate_run_id\"}".clone()),
                   Err(OrchestraStoreError.NotFound) => json_response(503, "{\"error\":\"run_capacity_exceeded\"}".clone()),
@@ -783,21 +804,38 @@ pub fn report_worker_error(portal: &mut OrchestraPortal, now_ms: Int, event: &St
   let _ = emit_log(&mut portal.telemetry, now_ms, Level.Error, &event, &List.new());
 }
 
-pub fn purge_history(portal: &mut OrchestraPortal, now_ms: Int, after: &Option<String>) -> Option<String>
-  intent "Remove expired terminal Run history and surface a failed maintenance pass."
+pub fn purge_history(portal: &mut OrchestraPortal, now_ms: Int, after: &Option<String>) -> PurgePage
+  intent "Remove one page of expired terminal Run history, log each Run that could not be removed, and surface a failed scan."
   requires none
   ensures none
   effects fs
 {
   match purge_expired_runs(&mut portal.store, now_ms, &after) {
-    Ok(next) => {
-      return next;
+    Ok(page) => {
+      let mut skipped = 0;
+      while skipped < page.failed {
+        report_worker_error(&mut portal, now_ms, &"history_purge_run_failed");
+        skipped = skipped + 1;
+      }
+      return page;
     }
     Err(_) => {
       report_worker_error(&mut portal, now_ms, &"history_purge_failed");
-      return None;
+      return empty_purge_page();
     }
   }
+}
+
+pub fn report_purge_sweep(portal: &mut OrchestraPortal, now_ms: Int, purged: Int, failed: Int)
+  intent "Log the number of Runs removed and skipped by one retention sweep."
+  requires none
+  ensures none
+  effects none
+{
+  let mut fields = List.new();
+  fields.push(field("purged", decimal_text(purged)));
+  fields.push(field("failed", decimal_text(failed)));
+  let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"history_purge_swept", &fields);
 }
 
 pub struct Work {
