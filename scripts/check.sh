@@ -117,7 +117,7 @@ printf 'Stage 3 component boundary and restart policy tests passed.\n'
 # Stage 4: HTTP authentication, dashboard and Argus outage recovery
 "$sigil" check --root "$stage_root" "$stage_root/stage4_test.sigil"
 "$sigil" build --root "$stage_root" "$stage_root/stage4_test.sigil" main -o "$scratch/stage4-test"
-native4=$("$scratch/stage4-test" | tail -n 1)
+native4=$(ORCHESTRA_TEST_DB="$scratch/stage4_db" "$scratch/stage4-test" | tail -n 1)
 if [[ $native4 != 0 ]]; then
   printf 'Stage 4 test failed with case %s.\n' "$native4" >&2
   exit 1

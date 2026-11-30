@@ -216,6 +216,8 @@ def exercise(proxy, orchestra, argus, fixture):
         lambda: json.loads(expect(200, "/api/v1/runs/run-1", viewer))["state"],
         lambda state: state == "succeeded",
     )
+    definition["steps"][0]["timeout_seconds"] = 21
+    assert json.loads(expect(200, "/api/v1/workflows/demo", operator, "PUT", definition)) == definition
     expect(409, "/api/v1/runs/run-1/cancel", operator, "POST", {})
     expect(404, "/api/v1/runs/missing/cancel", operator, "POST", {})
 
