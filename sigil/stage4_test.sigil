@@ -19,13 +19,20 @@ use orchestra_auth.Role;
 use orchestra_auth.authenticate_bearer;
 use orchestra_auth.new_auth_config;
 use orchestra_auth.role_entry;
+use orchestra_persistence.OrchestraStoreError;
 use orchestra_persistence.cancel_run;
 use orchestra_persistence.close_orchestra_store;
 use orchestra_persistence.complete_step;
 use orchestra_persistence.create_run;
+use orchestra_persistence.decode_run_state;
+use orchestra_persistence.encode_run_state;
+use orchestra_persistence.find_live_runs;
 use orchestra_persistence.get_run_info;
+use orchestra_persistence.load_workflow;
 use orchestra_persistence.open_orchestra_store;
 use orchestra_persistence.poll_run;
+use orchestra_persistence.replace_workflow;
+use orchestra_persistence.resume_run;
 use orchestra_persistence.save_workflow;
 use orchestra_portal.handle_orchestra_http;
 use orchestra_portal.new_orchestra_portal;
@@ -89,20 +96,46 @@ fn completes_before_deadline(elapsed_ms: Int) -> Option<Bool>
   return Some(run.status() == RunState.Succeeded);
 }
 
-fn persist_paused_fixture(path: &String, db_id: &Bytes) -> Result<Bool, Int>
-  intent "Set the test run to Paused in the database."
+fn reset_directory(dir: &String)
+  intent "Remove leftovers of an earlier run so that a case always starts from an empty database."
+  requires none
+  ensures none
+  effects fs
+{
+  let mut names = List.new();
+  names.push("main.db");
+  names.push("sigil_db.lock");
+  names.push("wal.log");
+  let mut i = 0;
+  while i < names.len() {
+    match names.get(i) {
+      Some(name) => {
+        let mut file = dir.as_bytes();
+        file.push(47);
+        file.extend(&name.as_bytes());
+        let _ = fs.remove_file(&Path.new(&file.to_string_utf8().unwrap_or("")));
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  let _ = fs.remove_dir(&Path.new(&dir.clone()));
+}
+
+fn persist_state_fixture(path: &String, db_id: &Bytes, run_id: &String, code: Int) -> Result<Bool, Int>
+  intent "Write a persisted state code of one run directly into the database, bypassing production APIs."
   requires none
   ensures none
   effects fs
 {
   let mut database = open_database(path.clone(), db_id.clone()).map_err(|error| 20)?;
   let mut tx = begin_tx(&mut database).map_err(|error| 21)?;
-  let stored = rel_get(&database, &mut tx, &"orch_runs", &Value.StrVal("run")).map_err(|error| 22)?.ok_or(23)?;
+  let stored = rel_get(&database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone())).map_err(|error| 22)?.ok_or(23)?;
   let mut row = List.new();
   let mut i = 0;
   while i < stored.len() {
     if i == 2 {
-      row.push(Value.IntVal(4));
+      row.push(Value.IntVal(code));
     } else {
       row.push(stored.get(i).map(|value| value.clone()).ok_or(24)?);
     }
@@ -114,7 +147,7 @@ fn persist_paused_fixture(path: &String, db_id: &Bytes) -> Result<Bool, Int>
   return Ok(true);
 }
 
-fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, expected_status: Int) -> Result<Bool, Int>
+fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, other_live: Bool, expected_status: Int) -> Result<Bool, Int>
   intent "Exercise authenticated workflow PUT with a known persisted run state."
   requires none
   ensures none
@@ -122,6 +155,7 @@ fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, expect
 {
   let now_ms = 1000000;
   let db_id = "orchestra-put!!!".as_bytes();
+  reset_directory(&path);
   let mut store = open_orchestra_store(path.clone(), db_id.clone()).map_err(|error| 30)?;
   let initial = "{\"workflow_id\":\"replace\",\"steps\":[{\"step_id\":\"before\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
   let workflow = parse_workflow(&initial).map_err(|error| 31)?;
@@ -139,6 +173,13 @@ fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, expect
   if run_state == RunState.Cancelled {
     let _ = cancel_run(&mut store, &mut run, now_ms).map_err(|error| 38)?;
   }
+  if other_live {
+    // 別ワークフローの未完了の Run は、対象ワークフローの置換を妨げない。
+    let other_definition = "{\"workflow_id\":\"other\",\"steps\":[{\"step_id\":\"keep\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+    let other = parse_workflow(&other_definition).map_err(|error| 54)?;
+    let _ = save_workflow(&mut store, &other, &other_definition, now_ms).map_err(|error| 55)?;
+    let _ = create_run(&mut store, &"other-run", &other, now_ms).map_err(|error| 56)?;
+  }
   if run_state == RunState.Paused {
     if mixed {
       let mut terminal = create_run(&mut store, &"finished", &workflow, now_ms).map_err(|error| 39)?;
@@ -146,7 +187,7 @@ fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, expect
       let _ = complete_step(&mut store, &mut terminal, 0, 1, Outcome.Success("null".as_bytes()), now_ms).map_err(|error| 42)?;
     }
     let _ = close_orchestra_store(store).map_err(|error| 43)?;
-    let _ = persist_paused_fixture(&path, &db_id)?;
+    let _ = persist_state_fixture(&path, &db_id, &"run", 4)?;
     store = open_orchestra_store(path.clone(), db_id).map_err(|error| 44)?;
   }
   let stored = get_run_info(&mut store, &"run").map_err(|error| 45)?;
@@ -179,9 +220,25 @@ fn test_replace_workflow(path: &String, run_state: RunState, mixed: Bool, expect
   if expected_status == 409 && response.body() != "{\"error\":\"conflicting_definition\"}".as_bytes() {
     return Err(50);
   }
+  // 200 のときは本文が新しい定義に置き換わり、409 のときは元の定義がそのまま残る（巻き戻し）。
+  let expected_payload = match expected_status == 200 {
+    true => replacement.clone(),
+    false => initial.clone(),
+  };
+  let expected_body = parse_workflow(&expected_payload).map_err(|error| 57)?.definition_json().map_err(|error| 58)?;
+  let mut read_wire = "GET /api/v1/workflows/replace HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer ".as_bytes();
+  read_wire.extend(&token);
+  read_wire.extend(&"\r\n\r\n".as_bytes());
+  let read_request = parse_request(&read_wire).ok_or(59)?;
+  let fetched = handle_orchestra_http(&lock, &auth, &read_request, now_ms, 1, 1);
+  if fetched.status() != 200 || fetched.body() != expected_body {
+    return Err(60);
+  }
   return Ok(true);
 }
 
+// 失敗コードの割り当て: main と test_outage は 1〜8、test_replacement_states の素の失敗は 900・901、
+// ケースごとの失敗は (ケース番号 + 1) * 100 + 30〜60（130〜960）、状態コードの試験は 1010 以上で、互いに重ならない。
 fn test_replacement_states(path: &String) -> Result<Bool, Int>
   intent "Cover all persisted run states and a mix of Paused and Succeeded."
   requires none
@@ -189,22 +246,183 @@ fn test_replacement_states(path: &String) -> Result<Bool, Int>
   effects clock, fs, net.client, task
 {
   let mut cases = List.new();
-  cases.push((RunState.Pending, false, 409));
-  cases.push((RunState.Running, false, 409));
-  cases.push((RunState.Paused, false, 409));
-  cases.push((RunState.Succeeded, false, 200));
-  cases.push((RunState.Failed, false, 200));
-  cases.push((RunState.Cancelled, false, 200));
-  cases.push((RunState.Paused, true, 409));
+  cases.push((RunState.Pending, false, false, 409));
+  cases.push((RunState.Running, false, false, 409));
+  cases.push((RunState.Paused, false, false, 409));
+  cases.push((RunState.Succeeded, false, false, 200));
+  cases.push((RunState.Failed, false, false, 200));
+  cases.push((RunState.Cancelled, false, false, 200));
+  cases.push((RunState.Paused, true, false, 409));
+  cases.push((RunState.Succeeded, false, true, 200));
+  cases.push((RunState.Failed, false, true, 200));
   let mut i = 0;
   while i < cases.len() {
-    let (run_state, mixed, expected_status) = cases.get(i).map(|entry| entry.clone()).ok_or(9)?;
+    let (run_state, mixed, other_live, expected_status) = cases.get(i).map(|entry| entry.clone()).ok_or(900)?;
     let mut case_path = path.as_bytes();
     case_path.extend(&decimal_text(i).as_bytes());
-    let directory = case_path.to_string_utf8().map_err(|error| 10)?;
-    let _ = test_replace_workflow(&directory, run_state, mixed, expected_status).map_err(|code| (i + 1) * 100 + code)?;
+    let directory = case_path.to_string_utf8().map_err(|error| 901)?;
+    let _ = test_replace_workflow(&directory, run_state, mixed, other_live, expected_status).map_err(|code| (i + 1) * 100 + code)?;
     i = i + 1;
   }
+  return Ok(true);
+}
+
+fn test_state_codes() -> Result<Bool, Int>
+  intent "Pin the persisted state codes and check that every one of them round-trips."
+  requires none
+  ensures none
+  effects none
+{
+  let mut cases = List.new();
+  cases.push((RunState.Pending, 0));
+  cases.push((RunState.Running, 1));
+  cases.push((RunState.Succeeded, 2));
+  cases.push((RunState.Failed, 3));
+  cases.push((RunState.Paused, 4));
+  cases.push((RunState.Cancelled, 5));
+  let mut i = 0;
+  while i < cases.len() {
+    let (run_state, code) = cases.get(i).map(|entry| entry.clone()).ok_or(1010)?;
+    if encode_run_state(&run_state) != code {
+      return Err(1011);
+    }
+    match decode_run_state(code) {
+      Ok(decoded) => {
+        if decoded != run_state || encode_run_state(&decoded) != code {
+          return Err(1012);
+        }
+      }
+      Err(_) => {
+        return Err(1013);
+      }
+    }
+    i = i + 1;
+  }
+  match decode_run_state(6) {
+    Err(OrchestraStoreError.Corrupt) => {}
+    _ => {
+      return Err(1014);
+    }
+  }
+  return Ok(true);
+}
+
+fn terminal_refused(outcome: Result<Run, OrchestraStoreError>) -> Bool
+  intent "Recognize the TerminalRun refusal."
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Err(OrchestraStoreError.TerminalRun) => true,
+    _ => false,
+  };
+}
+
+fn corrupt_refused(outcome: Result<Run, OrchestraStoreError>) -> Bool
+  intent "Recognize the Corrupt refusal."
+  requires none
+  ensures none
+  effects none
+{
+  return match outcome {
+    Err(OrchestraStoreError.Corrupt) => true,
+    _ => false,
+  };
+}
+
+fn test_resume_terminal(path: &String) -> Result<Bool, Int>
+  intent "resume_run refuses Succeeded as well as Failed and Cancelled runs (Succeeded was accepted before PR #14), and still resumes a live run."
+  requires none
+  ensures none
+  effects fs
+{
+  let db_id = "orchestra-resume".as_bytes();
+  reset_directory(&path);
+  let mut store = open_orchestra_store(path.clone(), db_id.clone()).map_err(|error| 1020)?;
+  let definition = "{\"workflow_id\":\"resume\",\"steps\":[{\"step_id\":\"only\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let workflow = parse_workflow(&definition).map_err(|error| 1021)?;
+  let _ = save_workflow(&mut store, &workflow, &definition, 1000).map_err(|error| 1022)?;
+  let mut succeeded = create_run(&mut store, &"succeeded", &workflow, 1000).map_err(|error| 1023)?;
+  let _ = poll_run(&mut store, &mut succeeded, 1000).map_err(|error| 1024)?.ok_or(1025)?;
+  let _ = complete_step(&mut store, &mut succeeded, 0, 1, Outcome.Success("null".as_bytes()), 1000).map_err(|error| 1026)?;
+  let mut failed = create_run(&mut store, &"failed", &workflow, 1000).map_err(|error| 1027)?;
+  let _ = poll_run(&mut store, &mut failed, 1000).map_err(|error| 1028)?.ok_or(1029)?;
+  let _ = complete_step(&mut store, &mut failed, 0, 1, Outcome.PermanentFailure, 1000).map_err(|error| 1030)?;
+  let mut cancelled = create_run(&mut store, &"cancelled", &workflow, 1000).map_err(|error| 1031)?;
+  let _ = cancel_run(&mut store, &mut cancelled, 1000).map_err(|error| 1032)?;
+  let _ = create_run(&mut store, &"live", &workflow, 1000).map_err(|error| 1033)?;
+  if !terminal_refused(resume_run(&mut store, &"succeeded", 2000)) {
+    return Err(1034);
+  }
+  if !terminal_refused(resume_run(&mut store, &"failed", 2000)) {
+    return Err(1035);
+  }
+  if !terminal_refused(resume_run(&mut store, &"cancelled", 2000)) {
+    return Err(1036);
+  }
+  let resumed = resume_run(&mut store, &"live", 2000).map_err(|error| 1037)?;
+  if resumed.status() != RunState.Running {
+    return Err(1038);
+  }
+  let _ = close_orchestra_store(store).map_err(|error| 1039)?;
+  return Ok(true);
+}
+
+fn test_unknown_state_code(path: &String) -> Result<Bool, Int>
+  intent "Fix what each caller does with an unknown persisted state code."
+  requires none
+  ensures none
+  effects fs
+{
+  let db_id = "orchestra-unknwn".as_bytes();
+  reset_directory(&path);
+  let mut store = open_orchestra_store(path.clone(), db_id.clone()).map_err(|error| 1040)?;
+  let definition = "{\"workflow_id\":\"unknown\",\"steps\":[{\"step_id\":\"before\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let workflow = parse_workflow(&definition).map_err(|error| 1041)?;
+  let _ = save_workflow(&mut store, &workflow, &definition, 1000).map_err(|error| 1042)?;
+  let _ = create_run(&mut store, &"good", &workflow, 1000).map_err(|error| 1043)?;
+  let _ = create_run(&mut store, &"bad", &workflow, 1000).map_err(|error| 1044)?;
+  let healthy_definition = "{\"workflow_id\":\"healthy\",\"steps\":[{\"step_id\":\"first\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let healthy = parse_workflow(&healthy_definition).map_err(|error| 1056)?;
+  let _ = save_workflow(&mut store, &healthy, &healthy_definition, 1000).map_err(|error| 1057)?;
+  let _ = close_orchestra_store(store).map_err(|error| 1045)?;
+  let _ = persist_state_fixture(&path, &db_id, &"bad", 99)?;
+  let mut reopened = open_orchestra_store(path.clone(), db_id).map_err(|error| 1046)?;
+
+  // find_live_runs: 未知のコードの Run だけを飛ばし、起動時の復旧は止めない。
+  let live = find_live_runs(&mut reopened, true).map_err(|error| 1047)?;
+  if live.len() != 1 || live.get(0) != Some(&"good".clone()) {
+    return Err(1048);
+  }
+  // resume_run と get_run_info: Corrupt を返す。
+  if !corrupt_refused(resume_run(&mut reopened, &"bad", 2000)) {
+    return Err(1049);
+  }
+  match get_run_info(&mut reopened, &"bad") {
+    Err(OrchestraStoreError.Corrupt) => {}
+    _ => {
+      return Err(1050);
+    }
+  }
+  // 置換: 走査は Run ID の昇順で、未知のコードの Run（bad）が先に見つかる。未知のコードの Run があれば Corrupt で拒否し、定義は巻き戻って元のままである（PUT は 500 になる）。
+  let replacement = "{\"workflow_id\":\"unknown\",\"steps\":[{\"step_id\":\"after\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let replaced = parse_workflow(&replacement).map_err(|error| 1051)?;
+  match replace_workflow(&mut reopened, &replaced, &replacement, 3000) {
+    Err(OrchestraStoreError.Corrupt) => {}
+    _ => {
+      return Err(1052);
+    }
+  }
+  let kept = load_workflow(&mut reopened, &"unknown").map_err(|error| 1053)?;
+  if kept.definition_json() != workflow.definition_json() {
+    return Err(1054);
+  }
+  // 別ワークフローの壊れた Run は、無関係なワークフローの置換を妨げない。
+  let healthy_replacement = "{\"workflow_id\":\"healthy\",\"steps\":[{\"step_id\":\"second\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let healthy_next = parse_workflow(&healthy_replacement).map_err(|error| 1058)?;
+  let _ = replace_workflow(&mut reopened, &healthy_next, &healthy_replacement, 3000).map_err(|error| 1059)?;
+  let _ = close_orchestra_store(reopened).map_err(|error| 1055)?;
   return Ok(true);
 }
 
@@ -226,6 +444,28 @@ pub fn main() -> Int
     return 8;
   }
   let path = env.get(&"ORCHESTRA_TEST_DB").unwrap_or("/tmp/orchestra_replace_test");
+  match test_state_codes() {
+    Ok(_) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  let mut resume_path = path.as_bytes();
+  resume_path.extend(&"-resume".as_bytes());
+  match test_resume_terminal(&resume_path.to_string_utf8().unwrap_or(path.clone())) {
+    Ok(_) => {}
+    Err(code) => {
+      return code;
+    }
+  }
+  let mut unknown_path = path.as_bytes();
+  unknown_path.extend(&"-unknown".as_bytes());
+  match test_unknown_state_code(&unknown_path.to_string_utf8().unwrap_or(path.clone())) {
+    Ok(_) => {}
+    Err(code) => {
+      return code;
+    }
+  }
   match test_replacement_states(&path) {
     Ok(_) => {}
     Err(code) => {
