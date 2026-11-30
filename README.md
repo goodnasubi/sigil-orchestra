@@ -44,3 +44,9 @@ Container orchestration (Kubernetes-like) built on Sigil
 - `receive_completion` でイベントをリースし、`completion_outcome` で試行 ID を照合します。共有の返信キューでは、消費側が試行 ID に対応する Dispatch にイベントを振り分けます。`complete_step` で Run の状態を保存した後に `acknowledge_completion` を呼びます。保存後の再配信時は、保存済みの状態から処理済みと確認できたイベントを ACK できます。
 - `orchestra_process` は部品ごとのレプリカ数と再起動・ヘルスチェックの方針を `sigil-container` に宣言します。ホストは単調時計に基づき `supervise` を定期的に呼び出します。現在の固定版で公開されている調整ループの実行先は `ModelRuntime` です。実 OCI 上の起動・停止・ヘルスプローブには、同じ調整ループに接続できる実ランタイムが必要です。
 - `scripts/check.sh` は、固定版の Summon HTTP 入口、実ループバック TCP 上の Herald、Container の調整モデルを使って境界を検証します。プロセスの異常終了からの待機・再起動・上限到達、正常終了時の非再起動、およびヘルスチェック異常を確認します。
+- `completion_outcome` は、まず `step_run_id` だけを調べて宛先を判定します。他の試行宛てのイベントは、ほかのフィールドに未知・重複・不正があっても `None` を返し、共有の返信キューの他の Dispatch を巻き込みません。自分宛てのイベントでは、未知のフィールド、`step_run_id`・`status`・`output` の重複、`status` と `output` の不整合を `InvalidEvent` にします。JSON として読めない、オブジェクトでない、`step_run_id` がない、`step_run_id` が重複しているイベントは宛先を決められないため `InvalidEvent` です。
+- 照合できず ACK されないイベント（`None` を返したもの、`InvalidEvent` になったもの）の扱いは呼び出し側の責務です。この層は ACK も破棄もしません。リースが切れると再配信されるため、呼び出し側は、期限切れによる破棄（死文化）か、キューからの取り除き（排出）を決めて実施してください。放置すると同じイベントが繰り返し配信されます。
+- 成功時の出力の 256 KiB 上限（`invoke_summon` の応答本文、キューの完了イベントの `output`）は、この層では検査しません。`Run.complete` に渡す前に、呼び出し側が確実に適用してください（第1段の保持上限に任せる場合も同じです）。入力側のペイロードは `invoke_summon` と `enqueue_step` が 256 KiB で検査します。
+- `start` は、再起動の上限に達した（`gave_up`）部品に対して `ProcessError.GaveUp` を返し、`run_process_step` では恒久的失敗にします。復帰には `restart` を使います。`register_component` は、`no`・`always`・`on_failure` 以外の再起動方針と負の `max_retries`・`backoff_ms` を `ProcessError.InvalidPolicy` で拒否します。
+- `stop_component` は、再起動の記録を消すために `sigil-container` の内部キー `restart:<id>` を直接削除します。公開の消去 API がないための措置で、`scripts/check.sh` の `container_sha` を更新するときは、キー形式と消去 API の有無を再確認してください。
+- 試験 `sigil/stage3_test.sigil` の `main` は、環境変数 `ORCHESTRA_TEST_QUEUE_DB`（Herald のデータディレクトリ）が未設定だと終了コード 72 で失敗します。固定の `/tmp` パスは使いません。`scripts/check.sh` は毎回、一時ディレクトリを設定します。

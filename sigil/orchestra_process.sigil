@@ -37,6 +37,8 @@ pub enum ProcessError {
   DuplicateComponent,
   InvalidName,
   NotConverged,
+  GaveUp,
+  InvalidPolicy,
   Container(ContainerError),
 }
 
@@ -126,6 +128,9 @@ pub fn register_component(pm: &mut ProcessManager, name: String, image_digest: S
 {
   if name.byte_len() == 0 {
     return Err(ProcessError.InvalidName);
+  }
+  if (restart_kind != "no" && restart_kind != "always" && restart_kind != "on_failure") || max_retries < 0 || backoff_ms < 0 {
+    return Err(ProcessError.InvalidPolicy);
   }
   if find_component(&pm, &name) >= 0 {
     return Err(ProcessError.DuplicateComponent);
@@ -244,11 +249,18 @@ pub fn run_supervision_loop(pm: &mut ProcessManager, start_ms: Int, interval_ms:
 }
 
 pub fn start_component(pm: &mut ProcessManager, name: &String, now_ms: Int) -> Result<Bool, ProcessError>
-  intent "部品を起動する: レプリカ 1 を宣言し、調整を 1 周回す"
+  intent "部品を起動する: レプリカ 1 を宣言し、調整を 1 周回す。再起動の上限に達した (GaveUp) 部品は GaveUp で拒否し、restart を促す"
   requires none
   ensures none
   effects none
 {
+  let idx = find_component(&pm, &name);
+  if idx < 0 {
+    return Err(ProcessError.UnknownComponent);
+  }
+  if phase_of(&pm, &instance_id_for(&name, 0)) == "GaveUp" {
+    return Err(ProcessError.GaveUp);
+  }
   set_desired(&mut pm, &name, 1)?;
   supervise(&mut pm, now_ms)?;
   let id = instance_id_for(&name, 0);
@@ -270,6 +282,10 @@ pub fn stop_component(pm: &mut ProcessManager, name: &String, now_ms: Int) -> Re
   if model_instance_status(&pm.runtime, &id) != "missing" {
     return Err(ProcessError.NotConverged);
   }
+  // 注意: sigil-container は再起動記録を消す公開 API を持たないため、ここでは記録キー "restart:<instance_id>" を
+  // 直接削除している。これは固定版 (scripts/check.sh の container_sha) の内部キー形式への依存である。
+  // container_sha を更新するときは、container.reconcile_loop の再起動記録のキー形式が変わっていないか
+  // (または公開の消去 API が追加されていないか) を必ず再確認すること。
   let mut key = "restart:".as_bytes();
   key.extend(&id.as_bytes());
   let mut deletes = List.new();
@@ -431,6 +447,9 @@ pub fn run_process_step(pm: &mut ProcessManager, name: &String, operation: &Stri
     return Outcome.PermanentFailure;
   }
   match action_result {
+    Err(ProcessError.GaveUp) => {
+      return Outcome.PermanentFailure;
+    }
     Err(_) => {
       return Outcome.TransientFailure;
     }
