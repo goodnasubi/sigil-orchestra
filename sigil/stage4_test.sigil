@@ -1,0 +1,119 @@
+module stage4_test
+  targets server
+  trust none
+
+use argus_observe.Level;
+use argus_observe.accept_line;
+use orchestra_auth.authenticate_bearer;
+use orchestra_auth.new_auth_config;
+use orchestra_telemetry.Telemetry;
+use orchestra_telemetry.build_batch;
+use orchestra_telemetry.dropped_total;
+use orchestra_telemetry.emit_log;
+use orchestra_telemetry.flush;
+use orchestra_telemetry.new_telemetry;
+use orchestra_telemetry.pending_dropped;
+use orchestra_telemetry.pending_lines;
+use rune_auth.issue_access_token;
+use sigix.text.find_from;
+
+fn valid_recovery(batch: &Bytes) -> Bool
+  intent "Validate the wire format and the single aggregated loss report."
+  requires none
+  ensures none
+  effects none
+{
+  let lines = batch.to_string_utf8().unwrap_or("").lines();
+  let mut i = 0;
+  let mut reports = 0;
+  let mut metrics = 0;
+  while i < lines.len() {
+    match lines.get(i) {
+      Some(line) => {
+        if line.byte_len() > 65536 || accept_line(&line).is_err() {
+          return false;
+        }
+        let wire = line.as_bytes();
+        if find_from(&wire, &"\"msg\":\"telemetry_dropped\"".as_bytes(), 0) >= 0 && find_from(&wire, &"\"dropped\":\"2\"".as_bytes(), 0) >= 0 {
+          reports = reports + 1;
+        }
+        if find_from(&wire, &"orchestra_telemetry_dropped_total".as_bytes(), 0) >= 0 {
+          metrics = metrics + 1;
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return reports == 1 && metrics == 1;
+}
+
+pub fn main() -> Int
+  intent "Check Rune issuer interoperability and telemetry loss recovery."
+  requires none
+  ensures none
+  effects none
+{
+  let key = Secret.from_bytes("01234567890123456789012345678901".as_bytes());
+  let token = issue_access_token(&key, &"sigil-orchestra", &"0123456789012345".as_bytes(), 1000, 60).unwrap_or(Bytes.new());
+  let auth = new_auth_config(key, List.new());
+  let mut header = "Bearer ".as_bytes();
+  header.extend(&token);
+  if authenticate_bearer(&auth, Some(header.clone()), 1000).is_err() || authenticate_bearer(&auth, Some(header), 1060).is_ok() {
+    return 1;
+  }
+  match new_telemetry(1, 65537) {
+    Some(telemetry) => {
+      let mut emitter = telemetry;
+      return test_outage(&mut emitter);
+    }
+    None => {
+      return 2;
+    }
+  }
+}
+
+fn test_outage(telemetry: &mut Telemetry) -> Int
+  intent "Check loss accumulation across an outage and recovery."
+  requires none
+  ensures none
+  effects none
+{
+  let now = 1760000000000;
+  if !emit_log(&mut telemetry, now, Level.Info, &"test_event", &List.new()) {
+    return 2;
+  }
+  let _ = emit_log(&mut telemetry, now, Level.Info, &"dropped_a", &List.new());
+  let _ = emit_log(&mut telemetry, now, Level.Info, &"dropped_b", &List.new());
+  if flush(&mut telemetry, now, |batch| false) || pending_dropped(&telemetry) != 2 || pending_lines(&telemetry) != 1 {
+    return 3;
+  }
+  if !flush(&mut telemetry, now, valid_recovery) || pending_dropped(&telemetry) != 0 || pending_lines(&telemetry) != 0 || dropped_total(&telemetry) != 2 {
+    return 4;
+  }
+  if find_from(&build_batch(&telemetry, now), &"telemetry_dropped\"".as_bytes(), 0) >= 0 {
+    return 5;
+  }
+  let mut oversized = Bytes.new();
+  let mut i = 0;
+  while i < 70000 {
+    oversized.push(120);
+    i = i + 1;
+  }
+  let text = oversized.to_string_utf8().unwrap_or("");
+  if !emit_log(&mut telemetry, now, Level.Info, &text, &List.new()) {
+    return 6;
+  }
+  let lines = build_batch(&telemetry, now).to_string_utf8().unwrap_or("").lines();
+  match lines.get(0) {
+    Some(line) => {
+      if line.byte_len() > 65536 || find_from(&line.as_bytes(), &"\"truncated\":true".as_bytes(), 0) < 0 || accept_line(&line).is_err() {
+        return 7;
+      }
+    }
+    None => {
+      return 8;
+    }
+  }
+  return 0;
+}

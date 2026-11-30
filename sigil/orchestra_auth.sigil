@@ -8,9 +8,8 @@ use rune_auth.user_subject;
 //
 // - API は `Authorization: Bearer <token>`。トークンの署名・期限・audience は sigix 標準の
 //   `web.verify_bearer`（sigil-rune-auth が発行する ADR 0037 のトークンと往復する）で検証する。
-// - ダッシュボードは運用者認証セッションクッキー（`__Host-sigil_session`、64 桁 hex の 32 バイト ID）または
-//   Bearer トークンを受け付ける。セッションの有効性判定は呼び出し側が渡す検証関数（運用では
-//   sigil-rune-auth の `validate_session`）に任せ、ここでは利用者 ID から主体名を作るだけにする。
+// - ダッシュボードは運用者セッションクッキー（`__Host-sigil_session`）または Bearer を受け付ける。
+//   HTTP 入口は Rune Auth の `GET /auth/session` に正規化した Cookie を送り、現在の主体を照会する。
 // - ロールは主体名（`u` ＋ 32 桁 hex）から設定表で引く。表に無い主体は認証済みでもロール無しとして
 //   `Forbidden` にする。トークンにロールを載せない（sigil-rune-auth のトークンは主体だけを運ぶ）。
 // - 未認証は `Unauthorized`（401）、権限不足は `Forbidden`（403）。理由別の詳細は返さない。
@@ -39,7 +38,6 @@ pub struct RoleEntry {
 }
 
 pub struct AuthConfig {
-  audience: String,
   key: Secret,
   roles: List<RoleEntry>,
 }
@@ -53,13 +51,13 @@ pub fn role_entry(subject: String, role: Role) -> RoleEntry
   return RoleEntry { subject: subject, role: role };
 }
 
-pub fn new_auth_config(audience: String, key: Secret, roles: List<RoleEntry>) -> AuthConfig
-  intent "Build the immutable authentication configuration: the token audience, its 32-byte key and the role table."
+pub fn new_auth_config(key: Secret, roles: List<RoleEntry>) -> AuthConfig
+  intent "Build the immutable authentication configuration: the 32-byte key for the fixed audience and the role table."
   requires none
   ensures none
   effects none
 {
-  return AuthConfig { audience: audience, key: key, roles: roles };
+  return AuthConfig { key: key, roles: roles };
 }
 
 pub fn role_of(config: &AuthConfig, subject: &String) -> Option<Role>
@@ -150,7 +148,7 @@ pub fn authenticate_bearer(config: &AuthConfig, authorization: Option<Bytes>, no
     return Err(AuthFailure.Unauthorized);
   }
   let token = value.slice(7, value.byte_len()).unwrap_or(Bytes.new());
-  return match web.verify_bearer(&config.key, &config.audience, &token, now) {
+  return match web.verify_bearer(&config.key, &"sigil-orchestra", &token, now) {
     Ok(identity) => Ok(identity.subject()),
     Err(_) => Err(AuthFailure.Unauthorized),
   };
@@ -171,7 +169,30 @@ fn hex_digit(b: Int) -> Int
   return 0 - 1;
 }
 
-fn session_id_from_cookie(cookie: &Bytes) -> Option<Secret>
+pub fn decode_key(value: &Bytes) -> Option<Secret>
+  intent "Decode exactly 32 bytes of lowercase hexadecimal."
+  requires none
+  ensures none
+  effects none
+{
+  if value.byte_len() != 64 {
+    return None;
+  }
+  let mut decoded = Bytes.new();
+  let mut i = 0;
+  while i < 64 {
+    let hi = hex_digit(value.get(i).unwrap_or(0));
+    let lo = hex_digit(value.get(i + 1).unwrap_or(0));
+    if hi < 0 || lo < 0 {
+      return None;
+    }
+    decoded.push(hi * 16 + lo);
+    i = i + 2;
+  }
+  return Some(Secret.from_bytes(decoded));
+}
+
+pub fn session_id_from_cookie(cookie: &Bytes) -> Option<Secret>
   intent "Extract the 64-digit lowercase hex session ID from the __Host-sigil_session cookie."
   requires none
   ensures none
@@ -201,21 +222,8 @@ fn session_id_from_cookie(cookie: &Bytes) -> Option<Secret>
         while end < v_len && cookie.get(end).unwrap_or(0) != 59 {
           end = end + 1;
         }
-        if end - start != 64 {
-          return None;
-        }
-        let mut id_bytes = Bytes.new();
-        let mut j = start;
-        while j < end {
-          let hi = hex_digit(cookie.get(j).unwrap_or(0));
-          let lo = hex_digit(cookie.get(j + 1).unwrap_or(0));
-          if hi < 0 || lo < 0 {
-            return None;
-          }
-          id_bytes.push(hi * 16 + lo);
-          j = j + 2;
-        }
-        return Some(Secret.from_bytes(id_bytes));
+        let value = cookie.slice(start, end).ok()?;
+        return decode_key(&value);
       }
     }
     while i < v_len && cookie.get(i).unwrap_or(0) != 59 {

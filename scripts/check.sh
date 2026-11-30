@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+server_output=
+if [[ $# != 0 ]]; then
+  if [[ $# != 2 || $1 != --build-server || -z $2 ]]; then
+    printf 'Usage: %s [--build-server output]\n' "$0" >&2
+    exit 2
+  fi
+  server_output=$2
+fi
+
 sigil_sha=d7ac5a98e76057e943217a30375a18b1468c2496
 # 更新時の注意: sigil/orchestra_process.sigil の stop_component は Container の内部キー "restart:<id>" を直接削除する。
 # container_sha を更新したらキー形式と公開の消去 API の有無を再確認すること。
@@ -8,6 +17,8 @@ container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
 herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
 summon_sha=54d2781bfe7c3e7e05956552611c3a2c8456f45d
 argus_sha=113aeed4932d841d752d752e77dc767ed6b4c886
+rune_sha=1aa36a7b571dd6ef1c211edb9514d6398c7d593d
+sigix_sha=430b484b4f8d35f313a857974f7d1d63ad06cad3
 sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -36,6 +47,9 @@ herald_root=$(pinned_source sigil-herald-queue "$herald_sha" "$scratch/herald")
 summon_root=$(pinned_source sigil-summon-functions "$summon_sha" "$scratch/summon")
 argus_root=$(pinned_source sigil-argus-observe "$argus_sha" "$scratch/argus")
 
+rune_root=$(pinned_source sigil-rune-auth "$rune_sha" "$scratch/rune")
+sigix_root=$(pinned_source sigix "$sigix_sha" "$scratch/sigix")
+
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$scratch/target"}
 CARGO_TARGET_DIR=$(mkdir -p -- "$CARGO_TARGET_DIR" && cd -- "$CARGO_TARGET_DIR" && pwd)
 rustup toolchain install "$rust_version" --profile minimal
@@ -50,6 +64,19 @@ stage_root="$scratch/src_root"
 mkdir -p "$stage_root"
 cp -r "$root"/* "$stage_root/"
 cp -r "$sigil_db_root/db" "$stage_root/"
+
+cp -r "$container_root/container" "$stage_root/"
+cp "$herald_root"/herald_{client,persistence,queue,server,wire}.sigil "$stage_root/"
+cp "$summon_root"/sigil/summon_{core,entrance,execution,observe}.sigil "$stage_root/"
+cp "$argus_root"/argus_observe.sigil "$stage_root/"
+cp "$rune_root/sigil/rune_auth.sigil" "$stage_root/"
+cp "$argus_root"/argus_{collect,health,query,receive}.sigil "$stage_root/"
+cp -r "$sigix_root/sigix" "$stage_root/"
+
+if [[ -n $server_output ]]; then
+  "$sigil" build --root "$stage_root" "$stage_root/orchestra_server.sigil" main -o "$server_output"
+  exit
+fi
 
 # Stage 1: DAG, dispatching, and mock execution
 "$sigil" check --root "$stage_root" "$stage_root/stage1_test.sigil"
@@ -78,10 +105,6 @@ python3 "$repo_root/tests/stage2_durability.py" "$scratch/stage2-test"
 printf 'Stage 2 durability tests passed.\n'
 
 # Stage 3: boundaries against the pinned components
-cp -r "$container_root/container" "$stage_root/"
-cp "$herald_root"/herald_{client,persistence,queue,server,wire}.sigil "$stage_root/"
-cp "$summon_root"/sigil/summon_{core,entrance,execution,observe}.sigil "$stage_root/"
-cp "$argus_root"/argus_observe.sigil "$stage_root/"
 "$sigil" check --root "$stage_root" "$stage_root/stage3_test.sigil"
 "$sigil" build --root "$stage_root" "$stage_root/stage3_test.sigil" main -o "$scratch/stage3-test"
 native3=$(ORCHESTRA_TEST_QUEUE_DB="$scratch/stage3_db" "$scratch/stage3-test" | tail -n 1)
@@ -90,3 +113,19 @@ if [[ $native3 != 0 ]]; then
   exit 1
 fi
 printf 'Stage 3 component boundary and restart policy tests passed.\n'
+
+# Stage 4: HTTP authentication, dashboard and Argus outage recovery
+"$sigil" check --root "$stage_root" "$stage_root/stage4_test.sigil"
+"$sigil" build --root "$stage_root" "$stage_root/stage4_test.sigil" main -o "$scratch/stage4-test"
+native4=$("$scratch/stage4-test" | tail -n 1)
+if [[ $native4 != 0 ]]; then
+  printf 'Stage 4 test failed with case %s.\n' "$native4" >&2
+  exit 1
+fi
+printf 'Stage 4 HTTP, dashboard and telemetry tests passed.\n'
+
+"$sigil" build --root "$stage_root" "$stage_root/orchestra_server.sigil" main -o "$scratch/orchestra-server"
+"$sigil" build --root "$stage_root" "$stage_root/stage4_argus_test_server.sigil" main -o "$scratch/argus-test-server"
+"$sigil" build --root "$sigix_root" "$sigix_root/main.sigil" main -o "$scratch/sigix-server"
+python3 "$repo_root/tests/stage4_http.py" "$scratch/orchestra-server" "$scratch/sigix-server" "$scratch/argus-test-server"
+printf 'Stage 4 sigix and Argus integration passed.\n'

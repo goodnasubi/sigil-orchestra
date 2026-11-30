@@ -37,16 +37,23 @@ pub struct ComponentMetrics {
   last_restarts: Int,
 }
 
+pub struct WorkflowMetrics {
+  name: String,
+  succeeded: Metric,
+  failed: Metric,
+  cancelled: Metric,
+}
+
 pub struct Metrics {
-  runs_succeeded: Metric,
-  runs_failed: Metric,
-  runs_cancelled: Metric,
+  workflows: List<WorkflowMetrics>,
+  other_workflows: WorkflowMetrics,
   workflow_duration: Metric,
   step_summon: Metric,
   step_queue: Metric,
   step_http: Metric,
   step_process: Metric,
   active_runs: Metric,
+  heartbeat: Metric,
   dropped_total: Metric,
   parts: List<ComponentMetrics>,
 }
@@ -116,6 +123,29 @@ fn make_metric(component: &String, name: &String, kind: MetricKind, labels: &Lis
   return metric(&component, &name, kind, &labels).ok();
 }
 
+fn run_labels(workflow: &String, status: &String) -> List<Label>
+  intent "Label only by the bounded workflow series and terminal state."
+  requires none
+  ensures none
+  effects none
+{
+  let mut labels = one_label(&"workflow", &workflow);
+  labels.push(label("status", status.clone()));
+  return labels;
+}
+
+fn workflow_metrics(component: &String, workflow: &String) -> Option<WorkflowMetrics>
+  intent "Make three terminal counters for a single workflow series."
+  requires none
+  ensures none
+  effects none
+{
+  let succeeded = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &run_labels(&workflow, &"succeeded"))?;
+  let failed = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &run_labels(&workflow, &"failed"))?;
+  let cancelled = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &run_labels(&workflow, &"cancelled"))?;
+  return Some(WorkflowMetrics { name: workflow.clone(), succeeded: succeeded, failed: failed, cancelled: cancelled });
+}
+
 fn build_metrics(component: &String) -> Option<Metrics>
   intent "Create every fixed metric of the component with its finite label values."
   requires none
@@ -123,31 +153,17 @@ fn build_metrics(component: &String) -> Option<Metrics>
   effects none
 {
   let no_labels = List.new();
-  let status = "status";
   let target = "target";
-  let succeeded = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"succeeded"))?;
-  let failed = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"failed"))?;
-  let cancelled = make_metric(&component, &"orchestra_workflow_runs_total", MetricKind.Counter, &one_label(&status, &"cancelled"))?;
   let duration = make_metric(&component, &"orchestra_workflow_duration_seconds", MetricKind.Histogram(seconds_buckets()), &no_labels)?;
   let summon_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"summon"))?;
   let queue_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"queue"))?;
   let http_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"http"))?;
   let process_metric = make_metric(&component, &"orchestra_step_duration_seconds", MetricKind.Histogram(seconds_buckets()), &one_label(&target, &"process"))?;
   let active = make_metric(&component, &"orchestra_active_runs", MetricKind.Gauge, &no_labels)?;
+  let mut heartbeat = make_metric(&component, &"heartbeat_ping", MetricKind.Gauge, &no_labels)?;
+  let _ = heartbeat.record(1.0);
   let dropped = make_metric(&component, &"orchestra_telemetry_dropped_total", MetricKind.Counter, &no_labels)?;
-  return Some(Metrics {
-    runs_succeeded: succeeded,
-    runs_failed: failed,
-    runs_cancelled: cancelled,
-    workflow_duration: duration,
-    step_summon: summon_metric,
-    step_queue: queue_metric,
-    step_http: http_metric,
-    step_process: process_metric,
-    active_runs: active,
-    dropped_total: dropped,
-    parts: List.new(),
-  });
+  return Some(Metrics { workflows: List.new(), other_workflows: workflow_metrics(&component, &"_other")?, workflow_duration: duration, step_summon: summon_metric, step_queue: queue_metric, step_http: http_metric, step_process: process_metric, active_runs: active, heartbeat: heartbeat, dropped_total: dropped, parts: List.new() });
 }
 
 pub fn new_telemetry(max_lines: Int, max_bytes: Int) -> Option<Telemetry>
@@ -161,16 +177,7 @@ pub fn new_telemetry(max_lines: Int, max_bytes: Int) -> Option<Telemetry>
   }
   let component = "sigil-orchestra";
   let metrics = build_metrics(&component)?;
-  return Some(Telemetry {
-    component: component,
-    max_lines: max_lines,
-    max_bytes: max_bytes,
-    lines: List.new(),
-    queued_bytes: 0,
-    dropped_pending: 0,
-    dropped_all: 0,
-    metrics: metrics,
-  });
+  return Some(Telemetry { component: component, max_lines: max_lines, max_bytes: max_bytes, lines: List.new(), queued_bytes: 0, dropped_pending: 0, dropped_all: 0, metrics: metrics });
 }
 
 fn two(n: Int) -> Bytes
@@ -180,7 +187,7 @@ fn two(n: Int) -> Bytes
   effects none
 {
   let mut out = Bytes.new();
-  out.push(48 + (n / 10) % 10);
+  out.push(48 + n / 10 % 10);
   out.push(48 + n % 10);
   return out;
 }
@@ -244,9 +251,9 @@ pub fn format_timestamp(ms: Int) -> String
   out.push(84);
   out.extend(&two(rest / 3600000));
   out.push(58);
-  out.extend(&two((rest / 60000) % 60));
+  out.extend(&two(rest / 60000 % 60));
   out.push(58);
-  out.extend(&two((rest / 1000) % 60));
+  out.extend(&two(rest / 1000 % 60));
   out.push(46);
   out.extend(&digits(rest % 1000, 3));
   out.push(90);
@@ -422,6 +429,17 @@ fn append_metric_lines(batch: &mut Bytes, m: &Metric, ts: &String)
   }
 }
 
+fn append_workflow_metrics(batch: &mut Bytes, m: &WorkflowMetrics, ts: &String)
+  intent "Append the three terminal counters of one workflow."
+  requires none
+  ensures none
+  effects none
+{
+  append_metric_lines(&mut batch, &m.succeeded, &ts);
+  append_metric_lines(&mut batch, &m.failed, &ts);
+  append_metric_lines(&mut batch, &m.cancelled, &ts);
+}
+
 pub fn build_batch(t: &Telemetry, now_ms: Int) -> Bytes
   intent "Build the NDJSON batch: the drop report (if any), the queued log lines and the current metric samples."
   requires none
@@ -450,15 +468,24 @@ pub fn build_batch(t: &Telemetry, now_ms: Int) -> Bytes
     }
     i = i + 1;
   }
-  append_metric_lines(&mut batch, &t.metrics.runs_succeeded, &ts);
-  append_metric_lines(&mut batch, &t.metrics.runs_failed, &ts);
-  append_metric_lines(&mut batch, &t.metrics.runs_cancelled, &ts);
+  append_workflow_metrics(&mut batch, &t.metrics.other_workflows, &ts);
+  let mut workflow = 0;
+  while workflow < t.metrics.workflows.len() {
+    match t.metrics.workflows.get(workflow) {
+      Some(series) => {
+        append_workflow_metrics(&mut batch, &series, &ts);
+      }
+      None => {}
+    }
+    workflow = workflow + 1;
+  }
   append_metric_lines(&mut batch, &t.metrics.workflow_duration, &ts);
   append_metric_lines(&mut batch, &t.metrics.step_summon, &ts);
   append_metric_lines(&mut batch, &t.metrics.step_queue, &ts);
   append_metric_lines(&mut batch, &t.metrics.step_http, &ts);
   append_metric_lines(&mut batch, &t.metrics.step_process, &ts);
   append_metric_lines(&mut batch, &t.metrics.active_runs, &ts);
+  append_metric_lines(&mut batch, &t.metrics.heartbeat, &ts);
   append_metric_lines(&mut batch, &t.metrics.dropped_total, &ts);
   let mut j = 0;
   while j < t.metrics.parts.len() {
@@ -474,19 +501,56 @@ pub fn build_batch(t: &Telemetry, now_ms: Int) -> Bytes
   return batch;
 }
 
+pub struct TelemetryBatch {
+  wire: Bytes,
+  lines: Int,
+  dropped: Int,
+}
+
+pub fn snapshot(t: &Telemetry, now_ms: Int) -> TelemetryBatch
+  intent "Snapshot the queue so the sender can release its lock during network I/O."
+  requires none
+  ensures none
+  effects none
+{
+  return TelemetryBatch { wire: build_batch(&t, now_ms), lines: t.lines.len(), dropped: t.dropped_pending };
+}
+
+pub fn acknowledge(t: &mut Telemetry, batch: &TelemetryBatch)
+  intent "Remove only acknowledged records and drops, preserving concurrent arrivals. The sender owns the single in-flight batch."
+  requires none
+  ensures none
+  effects none
+{
+  let mut remaining = List.new();
+  let mut bytes = 0;
+  let mut i = batch.lines;
+  while i < t.lines.len() {
+    match t.lines.get(i) {
+      Some(line) => {
+        bytes = bytes + line.byte_len();
+        remaining.push(line.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  t.lines = remaining;
+  t.queued_bytes = bytes;
+  t.dropped_pending = t.dropped_pending - batch.dropped;
+}
+
 pub fn flush(t: &mut Telemetry, now_ms: Int, sink: fn(&Bytes) -> Bool) -> Bool
   intent "Send the batch to the Argus intake through the sink. On success the queue is emptied and the drop count is considered reported; on failure everything is kept for the next attempt."
   requires none
   ensures none
   effects of(sink)
 {
-  let batch = build_batch(&t, now_ms);
-  if !sink(&batch) {
+  let batch = snapshot(&t, now_ms);
+  if !sink(&batch.wire) {
     return false;
   }
-  t.lines = List.new();
-  t.queued_bytes = 0;
-  t.dropped_pending = 0;
+  acknowledge(&mut t, &batch);
   return true;
 }
 
@@ -520,23 +584,55 @@ fn find_part(metrics: &Metrics, part: &String) -> Int
   return 0 - 1;
 }
 
-pub fn observe_run_finished(t: &mut Telemetry, status: &String, seconds: Float) -> Bool
-  intent "Count a finished run (succeeded, failed or cancelled) and observe its duration."
+fn record_run(metrics: &mut WorkflowMetrics, status: &String) -> Bool
+  intent "Record exactly one terminal outcome."
   requires none
   ensures none
   effects none
 {
   if status == "succeeded" {
-    let _ = t.metrics.runs_succeeded.record(1.0);
-  } else if status == "failed" {
-    let _ = t.metrics.runs_failed.record(1.0);
-  } else if status == "cancelled" {
-    let _ = t.metrics.runs_cancelled.record(1.0);
-  } else {
-    return false;
+    return metrics.succeeded.record(1.0).is_ok();
   }
+  if status == "failed" {
+    return metrics.failed.record(1.0).is_ok();
+  }
+  if status == "cancelled" {
+    return metrics.cancelled.record(1.0).is_ok();
+  }
+  return false;
+}
+
+pub fn observe_run_finished(t: &mut Telemetry, workflow: &String, status: &String, seconds: Float) -> Bool
+  intent "Increment a bounded workflow series and observe its overall runtime."
+  requires none
+  ensures none
+  effects none
+{
   let _ = t.metrics.workflow_duration.record(seconds);
-  return true;
+  let mut i = 0;
+  while i < t.metrics.workflows.len() {
+    match t.metrics.workflows.get_mut(i) {
+      Some(series) => {
+        if series.name == workflow {
+          return record_run(&mut series, &status);
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  if t.metrics.workflows.len() < 32 {
+    match workflow_metrics(&t.component, &workflow) {
+      Some(metrics) => {
+        let mut series = metrics;
+        let recorded = record_run(&mut series, &status);
+        t.metrics.workflows.push(series);
+        return recorded;
+      }
+      None => {}
+    }
+  }
+  return record_run(&mut t.metrics.other_workflows, &status);
 }
 
 pub fn observe_step(t: &mut Telemetry, target: &String, seconds: Float) -> Bool
@@ -581,8 +677,10 @@ pub fn set_component(t: &mut Telemetry, part: &String, healthy: Bool, restarts_t
     }
     let component = t.component.clone();
     let labels = one_label(&"part", &part);
+    let mut restart_labels = labels.clone();
+    restart_labels.push(label("reason", "policy"));
     let opt_h = make_metric(&component, &"orchestra_component_health", MetricKind.Gauge, &labels);
-    let opt_r = make_metric(&component, &"orchestra_component_restarts_total", MetricKind.Counter, &labels);
+    let opt_r = make_metric(&component, &"orchestra_component_restarts_total", MetricKind.Counter, &restart_labels);
     match opt_h {
       Some(h) => {
         match opt_r {
@@ -609,8 +707,8 @@ pub fn set_component(t: &mut Telemetry, part: &String, healthy: Bool, restarts_t
       let _ = entry.health.record(value);
       if restarts_total > entry.last_restarts {
         let _ = entry.restarts.record(to_float(restarts_total - entry.last_restarts));
-        entry.last_restarts = restarts_total;
       }
+      entry.last_restarts = restarts_total;
       return true;
     }
     None => {

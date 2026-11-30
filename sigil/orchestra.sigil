@@ -118,19 +118,31 @@ fn identifier(value: Option<JsonNode>) -> Result<String, DefinitionError>
   effects none
 {
   let id = text(value)?;
-  let bytes = id.as_bytes();
-  if bytes.byte_len() > 64 {
+  if !valid_identifier(&id) {
     return Err(DefinitionError.InvalidSchema);
+  }
+  return Ok(id);
+}
+
+pub fn valid_identifier(id: &String) -> Bool
+  intent "Check a nonempty identifier of up to 64 ASCII letters, digits or hyphens."
+  requires none
+  ensures none
+  effects none
+{
+  let bytes = id.as_bytes();
+  if bytes.byte_len() < 1 || bytes.byte_len() > 64 {
+    return false;
   }
   let mut i = 0;
   while i < bytes.byte_len() {
     let b = bytes.get(i).unwrap_or(0);
     if !(b == 45 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
-      return Err(DefinitionError.InvalidSchema);
+      return false;
     }
     i = i + 1;
   }
-  return Ok(id);
+  return true;
 }
 
 fn number(value: Option<JsonNode>, fallback: Int, low: Int, high: Int) -> Result<Int, DefinitionError>
@@ -369,6 +381,15 @@ impl Workflow {
     return self.id.clone();
   }
 
+  pub fn definition_json(self: &Workflow) -> Result<Bytes, Int>
+    intent "Serialize the validated workflow definition."
+    requires none
+    ensures none
+    effects none
+  {
+    return json.stringify(&self.document);
+  }
+
   pub fn steps(self: &Workflow) -> List<Step>
     intent "Return the validated steps in topological order."
     requires none
@@ -418,6 +439,15 @@ impl Workflow {
 }
 
 impl Step {
+  pub fn attempt_timeout_ms(self: &Step) -> Int
+    intent "Return the configured attempt timeout in milliseconds."
+    requires none
+    ensures none
+    effects none
+  {
+    return self.timeout_ms;
+  }
+
   pub fn step_id(self: &Step) -> String
     intent "Return the step ID."
     requires none

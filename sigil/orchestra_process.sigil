@@ -460,3 +460,23 @@ pub fn run_process_step(pm: &mut ProcessManager, name: &String, operation: &Stri
     Err(_) => Outcome.PermanentFailure,
   };
 }
+
+pub fn component_names(pm: &ProcessManager) -> List<String>
+  intent "Return names of the components declared in the process manager."
+  requires none
+  ensures none
+  effects none
+{
+  let mut names = List.new();
+  let mut i = 0;
+  while i < pm.components.len() {
+    match pm.components.get(i) {
+      Some(component) => {
+        names.push(component.name.clone());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return names;
+}

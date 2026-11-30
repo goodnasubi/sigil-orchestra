@@ -50,3 +50,33 @@ Container orchestration (Kubernetes-like) built on Sigil
 - `start` は、再起動の上限に達した（`gave_up`）部品に対して `ProcessError.GaveUp` を返し、`run_process_step` では恒久的失敗にします。復帰には `restart` を使います。`register_component` は、`no`・`always`・`on_failure` 以外の再起動方針と負の `max_retries`・`backoff_ms` を `ProcessError.InvalidPolicy` で拒否します。
 - `stop_component` は、再起動の記録を消すために `sigil-container` の内部キー `restart:<id>` を直接削除します。公開の消去 API がないための措置で、`scripts/check.sh` の `container_sha` を更新するときは、キー形式と消去 API の有無を再確認してください。
 - 試験 `sigil/stage3_test.sigil` の `main` は、環境変数 `ORCHESTRA_TEST_QUEUE_DB`（Herald のデータディレクトリ）が未設定だと終了コード 72 で失敗します。固定の `/tmp` パスは使いません。`scripts/check.sh` は毎回、一時ディレクトリを設定します。
+
+## 第4段 — HTTP API・総合監視ポータル・観測
+
+Linux x86-64 で Git、Rustup、C リンカーを用意し、`scripts/check.sh --build-server ./orchestra-server` でサーバーをビルドします。依存の完全なコミット SHA は `scripts/check.sh` にあります。引数なしの `scripts/check.sh` は第1〜4段の試験を実行します。
+
+`ORCHESTRA_BEARER_KEY_HEX` に Rune Auth の audience `sigil-orchestra` 用の鍵（32 バイト、小文字 hex 64 桁）を設定します。第1引数の一覧には永続データディレクトリ、`--role,主体,viewer|operator`、任意の `--component,部品名,イメージダイジェスト` を指定します。主体は Rune Auth が発行する `u` と小文字 hex 32 桁です。
+
+```sh
+./orchestra-server '[/var/lib/sigil-orchestra,--role,u0123456789abcdef0123456789abcdef,operator]'
+```
+
+- Orchestra は `127.0.0.1:${ORCHESTRA_PORT:-7480}` で待ち受けます。sigix のプロキシ設定で `/auth/` を Rune Auth、`/` を Orchestra に振り分けます。ブラウザーの公開オリジンは HTTPS にし、Rune Auth の公開オリジン設定と揃えます。
+- `ORCHESTRA_RUNE_PORT`（既定 7470）は Rune Auth の `GET /auth/session`、`ORCHESTRA_ARGUS_PORT`（既定 7490）は Argus の `POST /ingest` とクエリ API のループバックポートです。ダッシュボードは `/dashboard` または `/` で開けます。
+- ワーカーは `ORCHESTRA_SUMMON_PORT`（既定 7460）と `ORCHESTRA_HERALD_PORT`（既定 7450）に接続します。Summon が認証を要求する場合は `ORCHESTRA_SUMMON_BEARER` に有効なサービス用トークンを設定します。Herald の `ORCHESTRA_HERALD_REPLY_QUEUE`（既定 `orchestra-completions`）は Orchestra インスタンスごとに専用にします。
+- `http` ステップは `ORCHESTRA_HTTP_STEP_PORT` で明示的に設定した `http://127.0.0.1:<port>/…` に JSON を POST します。無設定時は無効です。部品操作と死活監視は第3段の `sigil-container` の調整モデルに委譲します。実 OCI プロセスを制御するには、同じ調整ループに接続できる実ランタイムが必要です。
+
+| HTTP | 必要な権限 | 処理 |
+| --- | --- | --- |
+| `GET /api/v1/workflows/{id}` | Viewer | 定義の取得 |
+| `POST /api/v1/workflows` | Operator | 定義の登録 |
+| `PUT /api/v1/workflows/{id}` | Operator | 定義の更新。未完了の Run がある場合は 409 |
+| `POST /api/v1/runs` | Operator | `{"workflow_id":"…","run_id":"…"}` で永続キューに登録。同じ Run ID は 409 |
+| `GET /api/v1/runs/{id}` | Viewer | Run の状態を取得 |
+| `POST /api/v1/runs/{id}/cancel` | Operator | Run のキャンセル |
+| `POST /api/v1/components/{name}/{start,stop,restart}` | Operator | 部品の制御 |
+| `GET /api/v1/portal`・`GET /api/v1/components` | Viewer | 総合監視データ・登録済み部品の状態を取得 |
+
+API は `Authorization: Bearer <token>` を要求します。ダッシュボードでは Bearer または Rune Auth の `__Host-sigil_session` を検証します。ダッシュボードの変更操作は同一オリジンのフォームから専用ヘッダー付きの POST として送られます。無効な資格情報は 401、ロールに許可されていない操作は 403 です。
+
+観測の送信タスクは `sigil-orchestra` の構造化ログ、メトリクス、Argus の heartbeat を NDJSON で送ります。送信中にポータルのロックを保持せず、バッファが満杯になった場合は欠落数をカウンターと復旧時の警告で報告します。CI は sigix・Orchestra・Argus をループバックで起動し、HTTP の応答、セッション照会、マークアップを含むログのエスケープ、部品状態、Run の実行とキャンセルを確認します。Rune Auth のトークン発行との互換性、送信失敗後の欠落報告、最大行サイズも試験します。

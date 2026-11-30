@@ -16,6 +16,7 @@ use db.relation.ScanOrder;
 use db.relation.column;
 use db.relation.rel_create_index;
 use db.relation.rel_create_table;
+use db.relation.rel_delete;
 use db.relation.rel_get;
 use db.relation.rel_index_exists;
 use db.relation.rel_insert;
@@ -562,6 +563,24 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
   ensures none
   effects fs
 {
+  return write_workflow(&mut store, &workflow, &payload, now, false);
+}
+
+pub fn replace_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &Bytes, now: Int) -> Result<Bool, OrchestraStoreError>
+  intent "Replace an existing workflow that has no nonterminal runs."
+  requires none
+  ensures none
+  effects fs
+{
+  return write_workflow(&mut store, &workflow, &payload, now, true);
+}
+
+fn write_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &Bytes, now: Int, replace: Bool) -> Result<Bool, OrchestraStoreError>
+  intent "Write a new or replacement definition with its payload atomically."
+  requires none
+  ensures none
+  effects fs
+{
   if store.stopped {
     return Err(OrchestraStoreError.Stopped);
   }
@@ -580,32 +599,60 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
   match existing {
     Some(wf_row) => {
       let existing_size = int_at(&wf_row, 2)?;
-      if existing_size != size {
-        let _ = tx_rollback(&mut tx, &mut store.database);
-        return Err(OrchestraStoreError.ConflictingDefinition);
-      }
-      let mut offset = 0;
-      let mut part = 0;
-      let chunk_limit = chunk_size();
-      while offset < size {
-        let mut end = offset + chunk_limit;
-        if end > size {
-          end = size;
+      if replace {
+        let rows = rel_scan(&store.database, &mut tx, &"orch_runs", &None, &None, &ScanOrder.Asc, -1).map_err(|error| map_db_error(&error))?;
+        let mut i = 0;
+        while i < rows.len() {
+          match rows.get(i) {
+            Some(row) => {
+              if int_at(&row, 2)? < 3 && str_at(&row, 1)? == id {
+                let _ = tx_rollback(&mut tx, &mut store.database);
+                return Err(OrchestraStoreError.ConflictingDefinition);
+              }
+            }
+            None => {}
+          }
+          i = i + 1;
         }
-        let expected_len = end - offset;
-        let existing_chunk = expect_chunk(&store.database, &mut tx, &"orch_wf_chunks", &wf_chunk_key(&id, part), expected_len)?;
-        let new_chunk = payload.slice(offset, end).map_err(|e| OrchestraStoreError.Corrupt)?;
-        if existing_chunk != new_chunk {
+        let limit = chunk_size();
+        let mut part = (size + limit - 1) / limit;
+        while part * limit < existing_size {
+          let _ = rel_delete(&store.database, &mut tx, &"orch_wf_chunks", &wf_chunk_key(&id, part)).map_err(|error| map_db_error(&error))?;
+          part = part + 1;
+        }
+      } else {
+        if existing_size != size {
           let _ = tx_rollback(&mut tx, &mut store.database);
           return Err(OrchestraStoreError.ConflictingDefinition);
         }
-        offset = end;
-        part = part + 1;
+        let mut offset = 0;
+        let mut part = 0;
+        let chunk_limit = chunk_size();
+        while offset < size {
+          let mut end = offset + chunk_limit;
+          if end > size {
+            end = size;
+          }
+          let expected_len = end - offset;
+          let existing_chunk = expect_chunk(&store.database, &mut tx, &"orch_wf_chunks", &wf_chunk_key(&id, part), expected_len)?;
+          let new_chunk = payload.slice(offset, end).map_err(|e| OrchestraStoreError.Corrupt)?;
+          if existing_chunk != new_chunk {
+            let _ = tx_rollback(&mut tx, &mut store.database);
+            return Err(OrchestraStoreError.ConflictingDefinition);
+          }
+          offset = end;
+          part = part + 1;
+        }
+        let _ = tx_rollback(&mut tx, &mut store.database);
+        return Ok(true);
       }
-      let _ = tx_rollback(&mut tx, &mut store.database);
-      return Ok(true);
     }
-    None => {}
+    None => {
+      if replace {
+        let _ = tx_rollback(&mut tx, &mut store.database);
+        return Err(OrchestraStoreError.NotFound);
+      }
+    }
   }
 
   let mut wf_row = List.new();
@@ -614,7 +661,7 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
   wf_row.push(Value.IntVal(size));
   wf_row.push(Value.IntVal(now));
 
-  let _ = rel_insert(&store.database, &mut tx, &"orch_workflows", &wf_row).map_err(|e| map_db_error(&e))?;
+  let _ = upsert_row(&store.database, &mut tx, &"orch_workflows", &Value.StrVal(id.clone()), &wf_row)?;
 
   let mut offset = 0;
   let mut part = 0;
@@ -629,7 +676,7 @@ pub fn save_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &
     let mut c_row = List.new();
     c_row.push(c_key.clone());
     c_row.push(Value.BytesVal(chunk));
-    let _ = rel_insert(&store.database, &mut tx, &"orch_wf_chunks", &c_row).map_err(|e| map_db_error(&e))?;
+    let _ = upsert_row(&store.database, &mut tx, &"orch_wf_chunks", &c_key, &c_row)?;
     offset = end;
     part = part + 1;
   }
@@ -1142,6 +1189,15 @@ pub fn find_running_runs(store: &mut OrchestraStore) -> Result<List<String>, Orc
   ensures none
   effects fs
 {
+  return find_live_runs(&mut store, false);
+}
+
+pub fn find_live_runs(store: &mut OrchestraStore, include_pending: Bool) -> Result<List<String>, OrchestraStoreError>
+  intent "Recover IDs of nonterminal runs, optionally including runs that have never dispatched."
+  requires none
+  ensures none
+  effects fs
+{
   if store.stopped {
     return Err(OrchestraStoreError.Stopped);
   }
@@ -1155,7 +1211,7 @@ pub fn find_running_runs(store: &mut OrchestraStore) -> Result<List<String>, Orc
     match rows.get(i) {
       Some(r) => {
         let st = int_at(&r, 2)?;
-        if st == 1 {
+        if st == 1 || (include_pending && (st == 0 || st == 2)) {
           running_ids.push(str_at(&r, 0)?);
         }
       }
