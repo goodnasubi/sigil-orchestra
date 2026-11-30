@@ -466,7 +466,7 @@ fn durability_phase1(dir: &String) -> Result<Bool, Int>
 {
   let mut store = check_res(open_orchestra_store(dir.clone(), test_db_id()), 601)?;
 
-  let json_payload = "{\"workflow_id\":\"dur-wf\",\"steps\":[{\"step_id\":\"dstep0\",\"target\":{\"type\":\"summon\",\"name\":\"dstep0\"}},{\"step_id\":\"dstep1\",\"depends_on\":[\"dstep0\"],\"target\":{\"type\":\"queue\",\"name\":\"dstep1\"}},{\"step_id\":\"dstep2\",\"depends_on\":[\"dstep1\"],\"target\":{\"type\":\"process\",\"name\":\"sigix\",\"operation\":\"reload\"}}]}".as_bytes();
+  let json_payload = "{\"workflow_id\":\"dur-wf\",\"steps\":[{\"step_id\":\"dstep0\",\"target\":{\"type\":\"summon\",\"name\":\"dstep0\"}},{\"step_id\":\"dstep1\",\"timeout_seconds\":3599,\"depends_on\":[\"dstep0\"],\"target\":{\"type\":\"queue\",\"name\":\"dstep1\"}},{\"step_id\":\"dstep2\",\"depends_on\":[\"dstep1\"],\"target\":{\"type\":\"process\",\"name\":\"sigix\",\"operation\":\"reload\"}}]}".as_bytes();
   let wf = check_res(parse_workflow(&json_payload), 602)?;
   check_res(save_workflow(&mut store, &wf, &json_payload, 100), 603)?;
 
@@ -476,15 +476,21 @@ fn durability_phase1(dir: &String) -> Result<Bool, Int>
   let step0_out = "{\"dstep0\":\"done\"}".as_bytes();
   check_res(complete_step(&mut store, &mut run, 0, 1, Outcome.Success(step0_out.clone()), 6020), 607)?;
 
-  let d1 = check_opt(check_res(poll_run(&mut store, &mut run, 6030), 608)?, 609)?;
+  let dispatch_ms = 6030;
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut run, dispatch_ms), 608)?, 609)?;
   check_bool(d1.index() == 1, 610)?;
   check_bool(d1.step_run_id() == "dur-run-1:dstep1:1", 611)?;
 
-  console.log(&"ORCHESTRA_DURABILITY_READY");
+  check_bool(d1.definition().attempt_timeout_ms() == 3599000, 612)?;
 
-  let mut loop_counter = 0;
-  while loop_counter < 1000000000 {
-    loop_counter = loop_counter + 1;
+  // Advance the injected clock by 30 minutes without completing step 1.
+  let still_running = check_res(poll_run(&mut store, &mut run, dispatch_ms + 1800000), 613)?;
+  check_bool(still_running.is_none() && run.status() == RunState.Running, 614)?;
+  console.log(&"ORCHESTRA_DURABILITY_READY");
+  // Keep the process alive without closing the store until the harness sends SIGKILL.
+  let mut wait_for_kill = 0;
+  while wait_for_kill < 1000000000 {
+    wait_for_kill = wait_for_kill + 1;
   }
 
   let _ = close_orchestra_store(store);
@@ -515,7 +521,8 @@ fn durability_phase2(dir: &String) -> Result<Bool, Int>
   }
   check_bool(found, 703)?;
 
-  let mut resumed_run = check_res(resume_run(&mut store, &"dur-run-1", 7000), 704)?;
+  let restart_ms = 1807000;
+  let mut resumed_run = check_res(resume_run(&mut store, &"dur-run-1", restart_ms), 704)?;
 
   let st0 = check_opt(resumed_run.step_state(0), 705)?;
   check_bool(st0 == StepState.Succeeded, 706)?;
@@ -526,17 +533,23 @@ fn durability_phase2(dir: &String) -> Result<Bool, Int>
 
   check_bool(resumed_run.cursor_index() == 1, 709)?;
 
-  let d1 = check_opt(check_res(poll_run(&mut store, &mut resumed_run, 7010), 710)?, 711)?;
+  let dispatch_ms = restart_ms + 10;
+  let d1 = check_opt(check_res(poll_run(&mut store, &mut resumed_run, dispatch_ms), 710)?, 711)?;
   check_bool(d1.index() == 1, 712)?;
+  check_bool(d1.step_run_id() == "dur-run-1:dstep1:1", 721)?;
+  check_bool(d1.attempt_number() == 1, 722)?;
 
   let step1_out = "{\"dstep1\":\"resumed_ok\"}".as_bytes();
-  check_res(complete_step(&mut store, &mut resumed_run, 1, 1, Outcome.Success(step1_out.clone()), 7020), 713)?;
+  // Complete the resumed attempt one millisecond before its deadline.
+  let completion_ms = dispatch_ms + d1.definition().attempt_timeout_ms() - 1;
+  let completed = check_res(complete_step(&mut store, &mut resumed_run, 1, 1, Outcome.Success(step1_out), completion_ms), 713)?;
+  check_bool(completed, 723)?;
 
-  let d2 = check_opt(check_res(poll_run(&mut store, &mut resumed_run, 7030), 714)?, 715)?;
+  let d2 = check_opt(check_res(poll_run(&mut store, &mut resumed_run, completion_ms + 10), 714)?, 715)?;
   check_bool(d2.index() == 2, 716)?;
 
   let step2_out = "{\"dstep2\":\"done\"}".as_bytes();
-  check_res(complete_step(&mut store, &mut resumed_run, 2, 1, Outcome.Success(step2_out.clone()), 7040), 717)?;
+  check_res(complete_step(&mut store, &mut resumed_run, 2, 1, Outcome.Success(step2_out), completion_ms + 20), 717)?;
 
   check_bool(resumed_run.status() == RunState.Succeeded, 718)?;
 

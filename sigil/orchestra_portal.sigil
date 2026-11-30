@@ -27,6 +27,7 @@ use orchestra_persistence.find_live_runs;
 use orchestra_persistence.get_run_info;
 use orchestra_persistence.load_workflow;
 use orchestra_persistence.poll_run;
+use orchestra_persistence.purge_expired_runs;
 use orchestra_persistence.replace_workflow;
 use orchestra_persistence.resume_run;
 use orchestra_persistence.save_workflow;
@@ -543,6 +544,13 @@ fn handle_api_http(portal: &mut OrchestraPortal, auth: &AuthConfig, subject: &St
           }
           match load_workflow(&mut portal.store, &wf_id) {
             Ok(wf) => {
+              if portal.runs.len() >= 16 {
+                return match get_run_info(&mut portal.store, &run_id) {
+                  Ok(_) => json_response(409, "{\"error\":\"duplicate_run_id\"}".clone()),
+                  Err(OrchestraStoreError.NotFound) => json_response(503, "{\"error\":\"run_capacity_exceeded\"}".clone()),
+                  Err(_) => json_response(500, "{\"error\":\"failed_to_create_run\"}".clone()),
+                };
+              }
               match create_run(&mut portal.store, &run_id, &wf, now_ms) {
                 Ok(run) => {
                   portal.runs.push(run);
@@ -773,6 +781,23 @@ pub fn report_worker_error(portal: &mut OrchestraPortal, now_ms: Int, event: &St
   effects none
 {
   let _ = emit_log(&mut portal.telemetry, now_ms, Level.Error, &event, &List.new());
+}
+
+pub fn purge_history(portal: &mut OrchestraPortal, now_ms: Int, after: &Option<String>) -> Option<String>
+  intent "Remove expired terminal Run history and surface a failed maintenance pass."
+  requires none
+  ensures none
+  effects fs
+{
+  match purge_expired_runs(&mut portal.store, now_ms, &after) {
+    Ok(next) => {
+      return next;
+    }
+    Err(_) => {
+      report_worker_error(&mut portal, now_ms, &"history_purge_failed");
+      return None;
+    }
+  }
 }
 
 pub struct Work {

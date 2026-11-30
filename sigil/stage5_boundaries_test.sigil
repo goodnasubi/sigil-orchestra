@@ -1,0 +1,238 @@
+module stage5_boundaries_test
+  targets server
+  trust none
+
+use orchestra.DefinitionError;
+use orchestra.Failure;
+use orchestra.Outcome;
+use orchestra.Run;
+use orchestra.RunState;
+use orchestra.StepState;
+use orchestra.parse_workflow;
+
+fn pad(bytes: &mut Bytes, size: Int)
+  intent "Fill a JSON document to an exact byte length with trailing whitespace."
+  requires none
+  ensures none
+  effects none
+{
+  let mut padding = " ".as_bytes();
+  while bytes.byte_len() + padding.byte_len() <= size {
+    bytes.extend(&padding);
+    let copy = padding.clone();
+    padding.extend(&copy);
+  }
+  let remaining = size - bytes.byte_len();
+  bytes.extend(&padding.slice(0, remaining).unwrap_or(Bytes.new()));
+}
+
+fn workflow_json(count: Int) -> Bytes
+  intent "Generate a valid definition with distinct step IDs."
+  requires none
+  ensures none
+  effects none
+{
+  let mut bytes = "{\"workflow_id\":\"boundary\",\"steps\":[".as_bytes();
+  let mut index = 0;
+  while index < count {
+    if index > 0 {
+      bytes.push(44);
+    }
+    bytes.extend(&"{\"step_id\":\"step-".as_bytes());
+    bytes.push(48 + index / 10);
+    bytes.push(48 + index % 10);
+    bytes.extend(&"\",\"target\":{\"type\":\"queue\",\"name\":\"q\"}}".as_bytes());
+    index = index + 1;
+  }
+  bytes.extend(&"]}".as_bytes());
+  return bytes;
+}
+
+fn complete_next(run: &mut Run, index: Int, output: Bytes) -> Bool
+  intent "Dispatch the expected step and complete its first attempt."
+  requires none
+  ensures none
+  effects none
+{
+  match run.poll(index * 2) {
+    Ok(Some(dispatch)) => {
+      if dispatch.index() != index || dispatch.attempt_number() != 1 {
+        return false;
+      }
+    }
+    _ => {
+      return false;
+    }
+  }
+  return run.complete(index, 1, Outcome.Success(output), index * 2 + 1).unwrap_or(false);
+}
+
+fn definitions() -> Result<Bool, DefinitionError>
+  intent "Finish a 64-step 512 KiB definition and reject the first value above each limit."
+  requires none
+  ensures none
+  effects none
+{
+  match parse_workflow(&workflow_json(65)) {
+    Err(DefinitionError.TooManySteps) => {}
+    _ => {
+      return Ok(false);
+    }
+  }
+  let mut bytes = workflow_json(64);
+  pad(&mut bytes, 524288);
+  let workflow = parse_workflow(&bytes)?;
+  bytes.push(32);
+  match parse_workflow(&bytes) {
+    Err(DefinitionError.TooLarge) => {}
+    _ => {
+      return Ok(false);
+    }
+  }
+  let mut run = Run.new(&workflow);
+  let mut index = 0;
+  while index < 64 {
+    if !complete_next(&mut run, index, "null".as_bytes()) {
+      return Ok(false);
+    }
+    index = index + 1;
+  }
+  return Ok(match run.status() {
+    RunState.Succeeded => run.step_count() == 64 && run.total_output_bytes() == 256,
+    _ => false,
+  });
+}
+
+fn stops_at_limit(run: &mut Run, index: Int, retained: Int) -> Bool
+  intent "Verify that exceeding a byte limit leaves the accumulated bytes unchanged and stops dispatch."
+  requires none
+  ensures none
+  effects none
+{
+  match run.status() {
+    RunState.Failed => {}
+    _ => {
+      return false;
+    }
+  }
+  match run.step_state(index) {
+    Some(StepState.Failed(Failure.OutputLimit)) => {}
+    _ => {
+      return false;
+    }
+  }
+  if run.total_output_bytes() != retained || run.output(index).is_some() {
+    return false;
+  }
+  match run.step_state(index + 1) {
+    Some(StepState.Skipped) => {}
+    _ => {
+      return false;
+    }
+  }
+  return match run.poll(index * 2 + 2) {
+    Ok(None) => run.total_output_bytes() == retained,
+    _ => false,
+  };
+}
+
+fn outputs() -> Result<Bool, DefinitionError>
+  intent "Finish exactly at the output limits, and stop without adding output when either limit is exceeded by one byte."
+  requires none
+  ensures none
+  effects none
+{
+  let exact = parse_workflow(&workflow_json(4))?;
+  let excess = parse_workflow(&workflow_json(6))?;
+  let mut at_limit = "null".as_bytes();
+  pad(&mut at_limit, 262144);
+  let mut big_step = at_limit.clone();
+  big_step.push(32);
+  let mut rejected_step = Run.new(&exact);
+  if !complete_next(&mut rejected_step, 0, big_step) || !stops_at_limit(&mut rejected_step, 0, 0) {
+    return Ok(false);
+  }
+  let mut accepted = Run.new(&exact);
+  let mut rejected_total = Run.new(&excess);
+  let mut index = 0;
+  while index < 4 {
+    if !complete_next(&mut accepted, index, at_limit.clone()) {
+      return Ok(false);
+    }
+    if !complete_next(&mut rejected_total, index, at_limit.clone()) {
+      return Ok(false);
+    }
+    if accepted.output(index).unwrap_or(Bytes.new()).byte_len() != 262144 {
+      return Ok(false);
+    }
+    index = index + 1;
+  }
+  match accepted.status() {
+    RunState.Succeeded => {}
+    _ => {
+      return Ok(false);
+    }
+  }
+  if accepted.total_output_bytes() != 1048576 || rejected_total.total_output_bytes() != 1048576 {
+    return Ok(false);
+  }
+  if !complete_next(&mut rejected_total, 4, "0".as_bytes()) {
+    return Ok(false);
+  }
+  return Ok(stops_at_limit(&mut rejected_total, 4, 1048576));
+}
+
+pub fn workflow_fuzz_digest() -> Int
+  intent "Summarize workflow parser results for a reproducible smoke corpus of byte mutations."
+  requires none
+  ensures none
+  effects none
+{
+  let seed = workflow_json(2);
+  let mut random_word = 7291;
+  let mut digest = 0;
+  let mut index = 0;
+  while index < 128 {
+    random_word = (random_word * 25173 + 13849) % 65536;
+    let offset = random_word % seed.byte_len();
+    let mut mutated = seed.slice(0, offset).unwrap_or(Bytes.new());
+    if index % 3 != 0 {
+      mutated.push(random_word / 256 % 256);
+    }
+    if index % 3 != 1 {
+      mutated.extend(&seed.slice(offset + 1, seed.byte_len()).unwrap_or(Bytes.new()));
+    }
+    let outcome_code = match parse_workflow(&mutated) {
+      Ok(workflow) => workflow.step_count(),
+      Err(DefinitionError.TooLarge) => 65,
+      Err(DefinitionError.InvalidJson) => 66,
+      Err(DefinitionError.InvalidSchema) => 67,
+      Err(DefinitionError.TooManySteps) => 68,
+      Err(DefinitionError.DuplicateStep) => 69,
+      Err(DefinitionError.UnknownDependency) => 70,
+      Err(DefinitionError.DuplicateDependency) => 71,
+      Err(DefinitionError.Cycle) => 72,
+    };
+    if outcome_code < 1 || outcome_code > 72 {
+      return 0 - index - 1;
+    }
+    digest = (digest * 257 + outcome_code) % 1000003;
+    index = index + 1;
+  }
+  return digest;
+}
+
+pub fn main() -> Int
+  intent "Return a case number on failure, or zero on success."
+  requires none
+  ensures none
+  effects none
+{
+  if !definitions().unwrap_or(false) {
+    return 1;
+  }
+  if !outputs().unwrap_or(false) {
+    return 2;
+  }
+  return 0;
+}
