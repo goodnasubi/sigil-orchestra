@@ -1,0 +1,255 @@
+module orchestra_auth
+  targets server
+  trust none
+
+use rune_auth.user_subject;
+
+// ADR 0072 決定 6: sigil-rune-auth によるトークン / セッション検証とロール認可。
+//
+// - API は `Authorization: Bearer <token>`。トークンの署名・期限・audience は sigix 標準の
+//   `web.verify_bearer`（sigil-rune-auth が発行する ADR 0037 のトークンと往復する）で検証する。
+// - ダッシュボードは運用者認証セッションクッキー（`__Host-sigil_session`、64 桁 hex の 32 バイト ID）または
+//   Bearer トークンを受け付ける。セッションの有効性判定は呼び出し側が渡す検証関数（運用では
+//   sigil-rune-auth の `validate_session`）に任せ、ここでは利用者 ID から主体名を作るだけにする。
+// - ロールは主体名（`u` ＋ 32 桁 hex）から設定表で引く。表に無い主体は認証済みでもロール無しとして
+//   `Forbidden` にする。トークンにロールを載せない（sigil-rune-auth のトークンは主体だけを運ぶ）。
+// - 未認証は `Unauthorized`（401）、権限不足は `Forbidden`（403）。理由別の詳細は返さない。
+
+pub enum Role {
+  Viewer,
+  Operator,
+}
+
+pub enum Action {
+  ViewDashboard,
+  QueryState,
+  ManageDefinitions,
+  ControlRuns,
+  ControlComponents,
+}
+
+pub enum AuthFailure {
+  Unauthorized,
+  Forbidden,
+}
+
+pub struct RoleEntry {
+  subject: String,
+  role: Role,
+}
+
+pub struct AuthConfig {
+  audience: String,
+  key: Secret,
+  roles: List<RoleEntry>,
+}
+
+pub fn role_entry(subject: String, role: Role) -> RoleEntry
+  intent "Bind one subject to a role."
+  requires none
+  ensures none
+  effects none
+{
+  return RoleEntry { subject: subject, role: role };
+}
+
+pub fn new_auth_config(audience: String, key: Secret, roles: List<RoleEntry>) -> AuthConfig
+  intent "Build the immutable authentication configuration: the token audience, its 32-byte key and the role table."
+  requires none
+  ensures none
+  effects none
+{
+  return AuthConfig { audience: audience, key: key, roles: roles };
+}
+
+pub fn role_of(config: &AuthConfig, subject: &String) -> Option<Role>
+  intent "Look up the configured role of a subject."
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < config.roles.len() {
+    match config.roles.get(i) {
+      Some(entry) => {
+        if entry.subject == subject {
+          return Some(entry.role.clone());
+        }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return None;
+}
+
+pub fn permits(role: &Role, action: &Action) -> Bool
+  intent "Viewer may only view and query; Operator may do everything."
+  requires none
+  ensures none
+  effects none
+{
+  return match role {
+    Role.Operator => true,
+    Role.Viewer => match action {
+      Action.ViewDashboard => true,
+      Action.QueryState => true,
+      _ => false,
+    },
+  };
+}
+
+pub fn role_name(role: &Role) -> String
+  intent "Return the fixed name of a role."
+  requires none
+  ensures none
+  effects none
+{
+  return match role {
+    Role.Viewer => "viewer",
+    Role.Operator => "operator",
+  };
+}
+
+fn bearer_scheme(prefix: &Bytes) -> Bool
+  intent "Compare the scheme and its single space with 'Bearer ' ignoring ASCII case."
+  requires none
+  ensures none
+  effects none
+{
+  let expected = "bearer ".as_bytes();
+  if prefix.byte_len() != 7 {
+    return false;
+  }
+  let mut i = 0;
+  while i < 7 {
+    let mut c = prefix.get(i).unwrap_or(256);
+    if c >= 65 && c <= 90 {
+      c = c + 32;
+    }
+    if c != expected.get(i).unwrap_or(257) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+pub fn authenticate_bearer(config: &AuthConfig, authorization: Option<Bytes>, now: Int) -> Result<String, AuthFailure>
+  intent "Verify one Bearer token for the configured audience and return its subject. Every failure is the same Unauthorized."
+  requires none
+  ensures none
+  effects none
+{
+  let value = authorization.ok_or(AuthFailure.Unauthorized)?;
+  if value.byte_len() < 8 {
+    return Err(AuthFailure.Unauthorized);
+  }
+  let prefix = value.slice(0, 7).unwrap_or(Bytes.new());
+  if !bearer_scheme(&prefix) {
+    return Err(AuthFailure.Unauthorized);
+  }
+  let token = value.slice(7, value.byte_len()).unwrap_or(Bytes.new());
+  return match web.verify_bearer(&config.key, &config.audience, &token, now) {
+    Ok(identity) => Ok(identity.subject()),
+    Err(_) => Err(AuthFailure.Unauthorized),
+  };
+}
+
+fn hex_digit(b: Int) -> Int
+  intent "Return the value of a lowercase hex digit or -1."
+  requires none
+  ensures none
+  effects none
+{
+  if b >= 48 && b <= 57 {
+    return b - 48;
+  }
+  if b >= 97 && b <= 102 {
+    return b - 87;
+  }
+  return 0 - 1;
+}
+
+fn session_id_from_cookie(cookie: &Bytes) -> Option<Secret>
+  intent "Extract the 64-digit lowercase hex session ID from the __Host-sigil_session cookie."
+  requires none
+  ensures none
+  effects none
+{
+  let target = "__Host-sigil_session=".as_bytes();
+  let t_len = target.byte_len();
+  let v_len = cookie.byte_len();
+  let mut i = 0;
+  while i < v_len {
+    while i < v_len && (cookie.get(i).unwrap_or(0) == 32 || cookie.get(i).unwrap_or(0) == 9) {
+      i = i + 1;
+    }
+    if i + t_len <= v_len {
+      let mut matched = true;
+      let mut k = 0;
+      while k < t_len && matched {
+        if cookie.get(i + k).unwrap_or(0) != target.get(k).unwrap_or(0) {
+          matched = false;
+        } else {
+          k = k + 1;
+        }
+      }
+      if matched {
+        let start = i + t_len;
+        let mut end = start;
+        while end < v_len && cookie.get(end).unwrap_or(0) != 59 {
+          end = end + 1;
+        }
+        if end - start != 64 {
+          return None;
+        }
+        let mut id_bytes = Bytes.new();
+        let mut j = start;
+        while j < end {
+          let hi = hex_digit(cookie.get(j).unwrap_or(0));
+          let lo = hex_digit(cookie.get(j + 1).unwrap_or(0));
+          if hi < 0 || lo < 0 {
+            return None;
+          }
+          id_bytes.push(hi * 16 + lo);
+          j = j + 2;
+        }
+        return Some(Secret.from_bytes(id_bytes));
+      }
+    }
+    while i < v_len && cookie.get(i).unwrap_or(0) != 59 {
+      i = i + 1;
+    }
+    if i < v_len {
+      i = i + 1;
+    }
+  }
+  return None;
+}
+
+pub fn authenticate_session(cookie: Option<Bytes>, validate: fn(&Secret) -> Option<Bytes>) -> Result<String, AuthFailure>
+  intent "Validate an operator session cookie through the caller's session validator and return the subject of its user."
+  requires none
+  ensures none
+  effects of(validate)
+{
+  let header = cookie.ok_or(AuthFailure.Unauthorized)?;
+  let id = session_id_from_cookie(&header).ok_or(AuthFailure.Unauthorized)?;
+  let user_id = validate(&id).ok_or(AuthFailure.Unauthorized)?;
+  let subject = user_subject(&user_id).ok_or(AuthFailure.Unauthorized)?;
+  return Ok(subject.to_string_utf8().unwrap_or(""));
+}
+
+pub fn authorize(config: &AuthConfig, subject: &String, action: &Action) -> Result<Role, AuthFailure>
+  intent "Authorize an authenticated subject for an action. A subject without a role, or whose role lacks the action, is Forbidden."
+  requires none
+  ensures none
+  effects none
+{
+  let role = role_of(config, subject).ok_or(AuthFailure.Forbidden)?;
+  if permits(&role, action) {
+    return Ok(role);
+  }
+  return Err(AuthFailure.Forbidden);
+}
