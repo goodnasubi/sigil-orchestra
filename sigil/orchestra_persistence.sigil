@@ -625,15 +625,18 @@ fn write_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &Byt
         while i < rows.len() {
           match rows.get(i) {
             Some(row) => {
-              let decoded = decode_run_state(int_at(&row, 2)?);
-              if decoded.is_err() {
-                let _ = tx_rollback(&mut tx, &mut store.database);
-                return Err(OrchestraStoreError.Corrupt);
-              }
-              let run_state = decoded.unwrap_or(RunState.Failed);
-              if !is_terminal_run_state(&run_state) && str_at(&row, 1)? == id {
-                let _ = tx_rollback(&mut tx, &mut store.database);
-                return Err(OrchestraStoreError.ConflictingDefinition);
+              // 対象ワークフローの Run だけを調べる。別ワークフローの壊れた Run は置換を妨げない。
+              if str_at(&row, 1)? == id {
+                let decoded = decode_run_state(int_at(&row, 2)?);
+                if decoded.is_err() {
+                  let _ = tx_rollback(&mut tx, &mut store.database);
+                  return Err(OrchestraStoreError.Corrupt);
+                }
+                let run_state = decoded.unwrap_or(RunState.Failed);
+                if !is_terminal_run_state(&run_state) {
+                  let _ = tx_rollback(&mut tx, &mut store.database);
+                  return Err(OrchestraStoreError.ConflictingDefinition);
+                }
               }
             }
             None => {}

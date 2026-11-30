@@ -383,6 +383,9 @@ fn test_unknown_state_code(path: &String) -> Result<Bool, Int>
   let _ = save_workflow(&mut store, &workflow, &definition, 1000).map_err(|error| 1042)?;
   let _ = create_run(&mut store, &"good", &workflow, 1000).map_err(|error| 1043)?;
   let _ = create_run(&mut store, &"bad", &workflow, 1000).map_err(|error| 1044)?;
+  let healthy_definition = "{\"workflow_id\":\"healthy\",\"steps\":[{\"step_id\":\"first\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let healthy = parse_workflow(&healthy_definition).map_err(|error| 1056)?;
+  let _ = save_workflow(&mut store, &healthy, &healthy_definition, 1000).map_err(|error| 1057)?;
   let _ = close_orchestra_store(store).map_err(|error| 1045)?;
   let _ = persist_state_fixture(&path, &db_id, &"bad", 99)?;
   let mut reopened = open_orchestra_store(path.clone(), db_id).map_err(|error| 1046)?;
@@ -415,6 +418,10 @@ fn test_unknown_state_code(path: &String) -> Result<Bool, Int>
   if kept.definition_json() != workflow.definition_json() {
     return Err(1054);
   }
+  // 別ワークフローの壊れた Run は、無関係なワークフローの置換を妨げない。
+  let healthy_replacement = "{\"workflow_id\":\"healthy\",\"steps\":[{\"step_id\":\"second\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"}}]}".as_bytes();
+  let healthy_next = parse_workflow(&healthy_replacement).map_err(|error| 1058)?;
+  let _ = replace_workflow(&mut reopened, &healthy_next, &healthy_replacement, 3000).map_err(|error| 1059)?;
   let _ = close_orchestra_store(reopened).map_err(|error| 1055)?;
   return Ok(true);
 }
