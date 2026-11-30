@@ -359,31 +359,35 @@ pub fn is_live_code(code: Int) -> Bool
   return code == run_code_pending() || code == run_code_running() || code == run_code_paused();
 }
 
-fn decode_run_state(val: Int) -> RunState
-  intent "Convert integer to RunState."
+// 永続化された状態コード（0 Pending、1 Running、2 Succeeded、3 Failed、4 Paused、5 Cancelled）。
+// 未知のコードは Corrupt として返し、終端（Failed）などへ黙って倒さない。呼び出し元ごとの扱い:
+//   write_workflow（置換）・resume_run・get_run_info: Corrupt を返す（置換は拒否して巻き戻し、PUT は 500）。
+//   find_live_runs: その Run だけを飛ばし、起動時の復旧全体は止めない。
+pub fn decode_run_state(val: Int) -> Result<RunState, OrchestraStoreError>
+  intent "Convert a stored integer to RunState, rejecting unknown codes."
   requires none
   ensures none
   effects none
 {
   if val == run_code_pending() {
-    return RunState.Pending;
+    return Ok(RunState.Pending);
   }
   if val == run_code_running() {
-    return RunState.Running;
+    return Ok(RunState.Running);
   }
   if val == run_code_succeeded() {
-    return RunState.Succeeded;
+    return Ok(RunState.Succeeded);
   }
   if val == run_code_failed() {
-    return RunState.Failed;
+    return Ok(RunState.Failed);
   }
   if val == run_code_paused() {
-    return RunState.Paused;
+    return Ok(RunState.Paused);
   }
   if val == run_code_cancelled() {
-    return RunState.Cancelled;
+    return Ok(RunState.Cancelled);
   }
-  return RunState.Failed;
+  return Err(OrchestraStoreError.Corrupt);
 }
 
 fn is_terminal_run_state(run_state: &RunState) -> Bool
@@ -402,7 +406,7 @@ fn is_terminal_run_state(run_state: &RunState) -> Bool
   };
 }
 
-fn encode_run_state(st: &RunState) -> Int
+pub fn encode_run_state(st: &RunState) -> Int
   intent "Convert RunState to integer."
   requires none
   ensures none
@@ -694,10 +698,18 @@ fn write_workflow(store: &mut OrchestraStore, workflow: &Workflow, payload: &Byt
         while i < rows.len() {
           match rows.get(i) {
             Some(row) => {
-              let run_state = decode_run_state(int_at(&row, 2)?);
-              if !is_terminal_run_state(&run_state) && str_at(&row, 1)? == id {
-                let _ = tx_rollback(&mut tx, &mut store.database);
-                return Err(OrchestraStoreError.ConflictingDefinition);
+              // 対象ワークフローの Run だけを調べる。別ワークフローの壊れた Run は置換を妨げない。
+              if str_at(&row, 1)? == id {
+                let decoded = decode_run_state(int_at(&row, 2)?);
+                if decoded.is_err() {
+                  let _ = tx_rollback(&mut tx, &mut store.database);
+                  return Err(OrchestraStoreError.Corrupt);
+                }
+                let run_state = decoded.unwrap_or(RunState.Failed);
+                if !is_terminal_run_state(&run_state) {
+                  let _ = tx_rollback(&mut tx, &mut store.database);
+                  return Err(OrchestraStoreError.ConflictingDefinition);
+                }
               }
             }
             None => {}
@@ -1443,8 +1455,13 @@ pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> R
   }
   let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
   let run_row = expect_row(&store.database, &mut tx, &"orch_runs", &Value.StrVal(run_id.clone()))?;
-  let persisted_status = int_at(&run_row, 2)?;
-  if is_terminal_code(persisted_status) {
+  let decoded_status = decode_run_state(int_at(&run_row, 2)?);
+  if decoded_status.is_err() {
+    let _ = tx_rollback(&mut tx, &mut store.database);
+    return Err(OrchestraStoreError.Corrupt);
+  }
+  let persisted_status = decoded_status.unwrap_or(RunState.Failed);
+  if is_terminal_run_state(&persisted_status) {
     let _ = tx_rollback(&mut tx, &mut store.database);
     return Err(OrchestraStoreError.TerminalRun);
   }
@@ -1552,7 +1569,7 @@ pub fn resume_run(store: &mut OrchestraStore, run_id: &String, now_ms: Int) -> R
     resumed_since = now_ms;
     resumed_delay = 0;
   }
-  if persisted_status == run_code_paused() {
+  if persisted_status == RunState.Paused {
     final_status = RunState.Paused;
   }
 
@@ -1596,7 +1613,7 @@ pub fn get_run_info(store: &mut OrchestraStore, run_id: &String) -> Result<RunIn
       let out_bytes = int_at(&row, 8)?;
       let created = int_at(&row, 9)?;
       let updated = int_at(&row, 10)?;
-      return Ok(RunInfo { id: run_id.clone(), workflow_id: wf_id, status: decode_run_state(st_code), cursor: cursor, attempt: attempt, output_bytes: out_bytes, created_at: created, updated_at: updated });
+      return Ok(RunInfo { id: run_id.clone(), workflow_id: wf_id, status: decode_run_state(st_code)?, cursor: cursor, attempt: attempt, output_bytes: out_bytes, created_at: created, updated_at: updated });
     }
     None => {
       return Err(OrchestraStoreError.NotFound);
