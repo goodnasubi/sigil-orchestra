@@ -1,36 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-sigil_sha=1b77e84b5364f6ee4273d6de901e38dbb967716e
+sigil_sha=d7ac5a98e76057e943217a30375a18b1468c2496
+container_sha=6d42183935ffce211e2841da4c175ff58abee8d0
+herald_sha=c02dd0db5c52d3f5fe455d975c9c11d824b4de42
+summon_sha=54d2781bfe7c3e7e05956552611c3a2c8456f45d
+argus_sha=113aeed4932d841d752d752e77dc767ed6b4c886
 sigil_db_sha=9483e36f08c35bfc62b3beeb008a531887506037
 rust_version=1.100.0
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
-sigil_root=${SIGIL_SOURCE:-"$scratch/sigil"}
-if [[ -z ${SIGIL_SOURCE:-} ]]; then
-  git init -q "$sigil_root"
-  git -C "$sigil_root" fetch --no-tags --depth=1 https://github.com/goodnasubi/sigil.git "$sigil_sha"
-  git -C "$sigil_root" checkout --quiet --detach FETCH_HEAD
-fi
-if [[ $(git -C "$sigil_root" rev-parse HEAD) != "$sigil_sha" ]] ||
-   [[ -n $(git -C "$sigil_root" status --porcelain --untracked-files=all) ]]; then
-  printf 'SIGIL_SOURCE must be a clean checkout of %s.\n' "$sigil_sha" >&2
-  exit 1
-fi
+pinned_source() {
+  local repo=$1 sha=$2 dir=$3
+  if [[ ! -d $dir ]]; then
+    git init -q "$dir"
+    git -C "$dir" fetch --no-tags --depth=1 "https://github.com/goodnasubi/$repo.git" "$sha" >&2
+    git -C "$dir" checkout --quiet --detach FETCH_HEAD
+  fi
+  if [[ $(git -C "$dir" rev-parse HEAD) != "$sha" ]] ||
+     [[ -n $(git -C "$dir" status --porcelain --untracked-files=all) ]]; then
+    printf '%s must be a clean checkout of %s.\n' "$dir" "$sha" >&2
+    return 1
+  fi
+  printf '%s\n' "$dir"
+}
 
-sigil_db_root=${SIGIL_DB_SOURCE:-"$scratch/sigil-db"}
-if [[ -z ${SIGIL_DB_SOURCE:-} ]]; then
-  git init -q "$sigil_db_root"
-  git -C "$sigil_db_root" fetch --no-tags --depth=1 https://github.com/goodnasubi/sigil-db.git "$sigil_db_sha"
-  git -C "$sigil_db_root" checkout --quiet --detach FETCH_HEAD
-fi
-if [[ $(git -C "$sigil_db_root" rev-parse HEAD) != "$sigil_db_sha" ]] ||
-   [[ -n $(git -C "$sigil_db_root" status --porcelain --untracked-files=all) ]]; then
-  printf 'SIGIL_DB_SOURCE must be a clean checkout of %s.\n' "$sigil_db_sha" >&2
-  exit 1
-fi
+sigil_root=$(pinned_source sigil "$sigil_sha" "${SIGIL_SOURCE:-"$scratch/sigil"}")
+sigil_db_root=$(pinned_source sigil-db "$sigil_db_sha" "${SIGIL_DB_SOURCE:-"$scratch/sigil-db"}")
+container_root=$(pinned_source sigil-container "$container_sha" "$scratch/container")
+herald_root=$(pinned_source sigil-herald-queue "$herald_sha" "$scratch/herald")
+summon_root=$(pinned_source sigil-summon-functions "$summon_sha" "$scratch/summon")
+argus_root=$(pinned_source sigil-argus-observe "$argus_sha" "$scratch/argus")
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$scratch/target"}
 CARGO_TARGET_DIR=$(mkdir -p -- "$CARGO_TARGET_DIR" && cd -- "$CARGO_TARGET_DIR" && pwd)
@@ -72,3 +74,17 @@ printf 'Stage 2 persistence tests passed.\n'
 # Stage 2: Process force-kill durability test
 python3 "$repo_root/tests/stage2_durability.py" "$scratch/stage2-test"
 printf 'Stage 2 durability tests passed.\n'
+
+# Stage 3: boundaries against the pinned components
+cp -r "$container_root/container" "$stage_root/"
+cp "$herald_root"/herald_{client,persistence,queue,server,wire}.sigil "$stage_root/"
+cp "$summon_root"/sigil/summon_{core,entrance,execution,observe}.sigil "$stage_root/"
+cp "$argus_root"/argus_observe.sigil "$stage_root/"
+"$sigil" check --root "$stage_root" "$stage_root/stage3_test.sigil"
+"$sigil" build --root "$stage_root" "$stage_root/stage3_test.sigil" main -o "$scratch/stage3-test"
+native3=$(ORCHESTRA_TEST_QUEUE_DB="$scratch/stage3_db" "$scratch/stage3-test" | tail -n 1)
+if [[ $native3 != 0 ]]; then
+  printf 'Stage 3 test failed with case %s.\n' "$native3" >&2
+  exit 1
+fi
+printf 'Stage 3 component boundary and restart policy tests passed.\n'
