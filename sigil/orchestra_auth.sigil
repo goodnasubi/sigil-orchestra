@@ -2,8 +2,6 @@ module orchestra_auth
   targets server
   trust none
 
-use rune_auth.user_subject;
-
 // ADR 0072 決定 6: sigil-rune-auth によるトークン / セッション検証とロール認可。
 //
 // - API は `Authorization: Bearer <token>`。トークンの署名・期限・audience は sigix 標準の
@@ -234,19 +232,6 @@ pub fn session_id_from_cookie(cookie: &Bytes) -> Option<Secret>
     }
   }
   return None;
-}
-
-pub fn authenticate_session(cookie: Option<Bytes>, validate: fn(&Secret) -> Option<Bytes>) -> Result<String, AuthFailure>
-  intent "Validate an operator session cookie through the caller's session validator and return the subject of its user."
-  requires none
-  ensures none
-  effects of(validate)
-{
-  let header = cookie.ok_or(AuthFailure.Unauthorized)?;
-  let id = session_id_from_cookie(&header).ok_or(AuthFailure.Unauthorized)?;
-  let user_id = validate(&id).ok_or(AuthFailure.Unauthorized)?;
-  let subject = user_subject(&user_id).ok_or(AuthFailure.Unauthorized)?;
-  return Ok(subject.to_string_utf8().unwrap_or(""));
 }
 
 pub fn authorize(config: &AuthConfig, subject: &String, action: &Action) -> Result<Role, AuthFailure>

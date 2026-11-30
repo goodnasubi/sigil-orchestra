@@ -4,6 +4,10 @@ module stage4_test
 
 use argus_observe.Level;
 use argus_observe.accept_line;
+use orchestra.Outcome;
+use orchestra.Run;
+use orchestra.RunState;
+use orchestra.parse_workflow;
 use orchestra_auth.authenticate_bearer;
 use orchestra_auth.new_auth_config;
 use orchestra_telemetry.Telemetry;
@@ -48,8 +52,22 @@ fn valid_recovery(batch: &Bytes) -> Bool
   return reports == 1 && metrics == 1;
 }
 
+fn completes_before_deadline(elapsed_ms: Int) -> Option<Bool>
+  intent "Apply a one-second attempt deadline even when the wall timestamps cross a second boundary."
+  requires none
+  ensures none
+  effects none
+{
+  let definition = parse_workflow(&"{\"workflow_id\":\"deadline\",\"steps\":[{\"step_id\":\"step\",\"target\":{\"type\":\"queue\",\"name\":\"jobs\"},\"timeout_seconds\":1}]}".as_bytes()).ok()?;
+  let mut run = Run.new(&definition);
+  let candidate = run.poll(1000).ok()?;
+  let dispatch = candidate?;
+  let _ = run.complete_with_elapsed(dispatch.index(), dispatch.attempt_number(), Outcome.Success("{}".as_bytes()), 2000, elapsed_ms).ok()?;
+  return Some(run.status() == RunState.Succeeded);
+}
+
 pub fn main() -> Int
-  intent "Check Rune issuer interoperability and telemetry loss recovery."
+  intent "Check Rune issuer interoperability, attempt timing and telemetry loss recovery."
   requires none
   ensures none
   effects none
@@ -61,6 +79,9 @@ pub fn main() -> Int
   header.extend(&token);
   if authenticate_bearer(&auth, Some(header.clone()), 1000).is_err() || authenticate_bearer(&auth, Some(header), 1060).is_ok() {
     return 1;
+  }
+  if completes_before_deadline(950) != Some(true) || completes_before_deadline(1000) != Some(false) {
+    return 8;
   }
   match new_telemetry(1, 65537) {
     Some(telemetry) => {

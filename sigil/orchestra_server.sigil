@@ -8,6 +8,7 @@ use herald_wire.Leased;
 use orchestra.Outcome;
 use orchestra.Target;
 use orchestra.valid_identifier;
+use orchestra_auth.AuthConfig;
 use orchestra_auth.Role;
 use orchestra_auth.decode_key;
 use orchestra_auth.new_auth_config;
@@ -28,6 +29,7 @@ use orchestra_portal.has_live_run;
 use orchestra_portal.new_orchestra_portal;
 use orchestra_portal.next_work;
 use orchestra_portal.recover_runs;
+use orchestra_portal.report_worker_error;
 use orchestra_portal.supervise_components;
 use orchestra_portal.telemetry_batch;
 use orchestra_process.new_process_manager;
@@ -54,6 +56,9 @@ struct Worker {
 
 struct Connection {
   shared: SyncShared<Lock<OrchestraPortal>>,
+  auth: SyncShared<AuthConfig>,
+  rune_port: Int,
+  argus_port: Int,
   conn: HttpConn,
 }
 
@@ -143,8 +148,24 @@ fn emit(shared: &SyncShared<Lock<OrchestraPortal>>, port: Int)
   }
 }
 
+fn supervise(shared: &SyncShared<Lock<OrchestraPortal>>)
+  intent "Keep component reconciliation independent of external workflow steps."
+  requires none
+  ensures none
+  effects clock, task.share, task.suspend
+{
+  let lock = shared.borrow();
+  match lock.acquire() {
+    Ok(guard) => {
+      let mut held = guard;
+      supervise_components(held.get_mut(), now_ms());
+    }
+    Err(_) => {}
+  }
+}
+
 fn poll(shared: &SyncShared<Lock<OrchestraPortal>>) -> Option<Work>
-  intent "Poll a durable run after reconciling local components."
+  intent "Poll a durable run for its next step."
   requires none
   ensures none
   effects clock, fs, task.share, task.suspend
@@ -155,8 +176,14 @@ fn poll(shared: &SyncShared<Lock<OrchestraPortal>>) -> Option<Work>
       let mut held = guard;
       let portal = held.get_mut();
       let now = now_ms();
-      supervise_components(&mut portal, now);
-      return next_work(&mut portal, now).ok()?;
+      match next_work(&mut portal, now) {
+        Ok(work) => {
+          return work;
+        }
+        Err(_) => {
+          report_worker_error(&mut portal, now, &"worker_poll_failed");
+        }
+      }
     }
     Err(_) => {}
   }
@@ -236,7 +263,16 @@ fn commit_outcome(shared: &SyncShared<Lock<OrchestraPortal>>, work: &Work, outco
   match lock.acquire() {
     Ok(guard) => {
       let mut held = guard;
-      return finish_work(held.get_mut(), &work, outcome, now_ms()).is_ok();
+      let portal = held.get_mut();
+      let now = now_ms();
+      match finish_work(&mut portal, &work, outcome, now) {
+        Ok(_) => {
+          return true;
+        }
+        Err(_) => {
+          report_worker_error(&mut portal, now, &"worker_commit_failed");
+        }
+      }
     }
     Err(_) => {}
   }
@@ -253,8 +289,9 @@ fn queue_work(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig,
     let _ = commit_outcome(&shared, &work, Outcome.TransientFailure);
     return;
   }
-  let deadline = work.started + work.dispatch.definition().attempt_timeout_ms();
-  while now_ms() < deadline && run_is_live(&shared, &work.run_id) {
+  let timeout_ns = work.dispatch.definition().attempt_timeout_ms() * 1000000;
+  let start = work.started_ns.clone().unwrap_or(0);
+  while work.started_ns.is_some() && clock.monotonic_nanos().map(|now| now - start).unwrap_or(timeout_ns) < timeout_ns && run_is_live(&shared, &work.run_id) {
     match read_queue(&config) {
       Some(delivery) => {
         match completion_outcome(&delivery, &work.dispatch) {
@@ -283,7 +320,7 @@ fn queue_work(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig,
   let _ = commit_outcome(&shared, &work, Outcome.TransientFailure);
 }
 
-fn send_json(port: Int, path: &String, body: &Bytes, request_id: &String, token: &String) -> Option<HttpResponse>
+fn send_json(port: Int, path: &String, body: &Bytes, request_id: &String, token: &String, timeout_ms: Int) -> Option<HttpResponse>
   intent "Submit a JSON step with its correlation identifier and optional service credential."
   requires none
   ensures none
@@ -297,7 +334,7 @@ fn send_json(port: Int, path: &String, body: &Bytes, request_id: &String, token:
     bearer.extend(&token.as_bytes());
     headers.push(hdr(&"Authorization", &bearer));
   }
-  return exchange_upstream(port, &"POST", &path, &headers, &body);
+  return exchange_upstream(port, &"POST", &path, &headers, &body, timeout_ms);
 }
 
 fn http_work(config: &WorkerConfig, work: &Work, url: &String) -> Outcome
@@ -314,7 +351,7 @@ fn http_work(config: &WorkerConfig, work: &Work, url: &String) -> Outcome
     return Outcome.PermanentFailure;
   }
   let path = bytes.slice(port_end, bytes.byte_len()).unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("");
-  match send_json(config.http_port, &path, &work.input, &work.dispatch.step_run_id(), &"") {
+  match send_json(config.http_port, &path, &work.input, &work.dispatch.step_run_id(), &"", work.dispatch.definition().attempt_timeout_ms()) {
     Some(response) => {
       let status = response.status();
       if status >= 200 && status < 300 {
@@ -338,9 +375,10 @@ fn execute(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig, wo
   if !run_is_live(&shared, &work.run_id) {
     return;
   }
+  let timeout_ms = work.dispatch.definition().attempt_timeout_ms();
   let outcome = match work.dispatch.definition().execution_target() {
     Target.Process(name, operation) => process_work(&shared, &name, &operation),
-    Target.Summon(_) => invoke_summon(&work.dispatch, &work.input, |path, body, id| send_json(config.summon_port, &path, &body, &id, &config.summon_token)),
+    Target.Summon(_) => invoke_summon(&work.dispatch, &work.input, |path, body, id| send_json(config.summon_port, &path, &body, &id, &config.summon_token, timeout_ms)),
     Target.Http(url) => http_work(&config, &work, &url),
     Target.Queue(_) => Outcome.TransientFailure,
   };
@@ -388,18 +426,26 @@ fn run_worker(shared: &SyncShared<Lock<OrchestraPortal>>, config: &WorkerConfig)
   }
 }
 
-fn serve(portal: OrchestraPortal, listener: &TcpListener, config: WorkerConfig) -> Int
+fn serve(portal: OrchestraPortal, listener: &TcpListener, config: WorkerConfig, auth_config: AuthConfig, rune_port: Int) -> Int
   intent "Accept private HTTP traffic behind sigix and run the workflow and telemetry workers."
   requires none
   ensures none
   effects clock, fs, net, task
 {
   let shared = SyncShared.new(Lock.new(portal));
-  return task.roots(34, |group| {
+  let auth = SyncShared.new(auth_config);
+  return task.roots(35, |group| {
     let worker = group.reserve();
     worker.start(Worker { shared: shared.clone(), config: config.clone() }, |data| {
       run_worker(&data.shared, &data.config);
     }, |data| {});
+    let supervisor = group.reserve();
+    supervisor.start(shared.clone(), |shared_portal| {
+      while true {
+        supervise(&shared_portal);
+        task.sleep(100);
+      }
+    }, |shared_portal| {});
     let emitter = group.reserve();
     emitter.start(Worker { shared: shared.clone(), config: config.clone() }, |data| {
       while true {
@@ -411,18 +457,8 @@ fn serve(portal: OrchestraPortal, listener: &TcpListener, config: WorkerConfig) 
       let slot = group.reserve();
       match listener.accept() {
         Ok(stream) => {
-          slot.start(Connection { shared: shared.clone(), conn: http.conn(stream) }, |data| {
-            http.serve_conn(&data.conn, &http.default_limits().with_body(524288), |request| {
-              let lock = data.shared.borrow();
-              match lock.acquire() {
-                Ok(guard) => {
-                  let mut held = guard;
-                  return handle_orchestra_http(held.get_mut(), &request, now_ms());
-                }
-                Err(_) => {}
-              }
-              return HttpResponse.new(503, Bytes.new());
-            });
+          slot.start(Connection { shared: shared.clone(), auth: auth.clone(), rune_port: rune_port, argus_port: config.argus_port, conn: http.conn(stream) }, |data| {
+            http.serve_conn(&data.conn, &http.default_limits().with_body(524288), |request| handle_orchestra_http(data.shared.borrow(), data.auth.borrow(), &request, now_ms(), data.rune_port, data.argus_port));
           }, |data| {
             http.abort_conn(data.conn, &http.default_limits().with_body(524288));
           });
@@ -499,17 +535,18 @@ pub fn main(args: List<String>) -> Int
   if port < 1 || port > 65535 || argus_port < 1 || argus_port > 65535 || rune_port < 1 || rune_port > 65535 || summon_port < 1 || summon_port > 65535 {
     return 2;
   }
+  // sigil-db persists this 16-byte database identifier in its headers for format validation.
   match open_orchestra_store(db_path, "orchestra-store!".as_bytes()) {
     Ok(store) => {
       match new_telemetry(128, 262144) {
         Some(telemetry) => {
-          let mut portal = new_orchestra_portal(new_auth_config(key, roles), store, pm, telemetry, argus_port, rune_port);
+          let mut portal = new_orchestra_portal(store, pm, telemetry);
           if recover_runs(&mut portal, now_ms()).is_err() {
             return 3;
           }
           match net.listen(&"127.0.0.1", port, 128) {
             Ok(listener) => {
-              return serve(portal, &listener, WorkerConfig { argus_port: argus_port, summon_port: summon_port, summon_token: summon_token, herald_port: herald_port, reply_queue: reply_queue, http_port: http_port });
+              return serve(portal, &listener, WorkerConfig { argus_port: argus_port, summon_port: summon_port, summon_token: summon_token, herald_port: herald_port, reply_queue: reply_queue, http_port: http_port }, new_auth_config(key, roles), rune_port);
             }
             Err(_) => {}
           }

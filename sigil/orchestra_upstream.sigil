@@ -40,16 +40,16 @@ pub fn request_upstream(port: Int, method: &String, path: &String, cookie: &Opti
     }
     None => {}
   }
-  return exchange_upstream(port, &method, &path, &headers, &body);
+  return exchange_upstream(port, &method, &path, &headers, &body, 1000);
 }
 
-pub fn exchange_upstream(port: Int, method: &String, path: &String, headers: &List<Hdr>, body: &Bytes) -> Option<HttpResponse>
+pub fn exchange_upstream(port: Int, method: &String, path: &String, headers: &List<Hdr>, body: &Bytes, read_ms: Int) -> Option<HttpResponse>
   intent "Call a local upstream through a bounded sigix transport."
   requires none
   ensures none
   effects clock, net.client, task
 {
-  if port < 1 || port > 65535 {
+  if port < 1 || port > 65535 || read_ms < 1 {
     return None;
   }
   let path_bytes = path.as_bytes();
@@ -101,6 +101,6 @@ pub fn exchange_upstream(port: Int, method: &String, path: &String, headers: &Li
   indexes.push(0);
   let cursors = Lock.new(indexes);
   let origin = source(false, &None);
-  let forwarded = forward(&req, &origin, &route, 0, &cursors, 500, 1000, 2097152);
+  let forwarded = forward(&req, &origin, &route, 0, &cursors, 500, read_ms, 2097152);
   return Some(forwarded.res);
 }

@@ -1018,11 +1018,21 @@ pub fn complete_step(store: &mut OrchestraStore, run: &mut Run, index: Int, atte
   ensures none
   effects fs
 {
+  let elapsed_ms = now_ms - run.elapsed_since_ms();
+  return complete_step_with_elapsed(&mut store, &mut run, index, attempt, outcome, now_ms, elapsed_ms);
+}
+
+pub fn complete_step_with_elapsed(store: &mut OrchestraStore, run: &mut Run, index: Int, attempt: Int, outcome: Outcome, now_ms: Int, elapsed_ms: Int) -> Result<Bool, OrchestraStoreError>
+  intent "Persist a completion with the measured attempt duration used for the deadline check."
+  requires none
+  ensures none
+  effects fs
+{
   if store.stopped {
     return Err(OrchestraStoreError.Stopped);
   }
   let mut candidate = run.clone();
-  let completed = candidate.complete(index, attempt, outcome.clone(), now_ms).map_err(|e| OrchestraStoreError.Run(e))?;
+  let completed = candidate.complete_with_elapsed(index, attempt, outcome.clone(), now_ms, elapsed_ms).map_err(|e| OrchestraStoreError.Run(e))?;
 
   let mut tx = begin_tx(&mut store.database).map_err(|e| map_db_error(&e))?;
   let run_id = candidate.run_id();

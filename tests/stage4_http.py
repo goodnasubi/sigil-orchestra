@@ -1,6 +1,7 @@
 """Exercise the pinned sigix and Argus processes through Orchestra's HTTP entry."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime, timezone
 import hashlib
@@ -9,6 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import subprocess
@@ -26,14 +28,15 @@ OPERATOR = "u" + "22" * 16
 COOKIE = "__Host-sigil_session=" + ("ab" * 32)
 
 
-def bearer(subject, audience="sigil-orchestra"):
+def bearer(subject, audience="sigil-orchestra", *, expired=False):
     def encoded(value):
         return base64.urlsafe_b64encode(value).rstrip(b"=")
 
     now = int(time.time())
     audience = audience.encode()
     subject = subject.encode()
-    payload = struct.pack(">QQH", now, now + 300, len(audience)) + audience
+    issued_at, expires_at = (now - 300, now - 1) if expired else (now, now + 300)
+    payload = struct.pack(">QQH", issued_at, expires_at, len(audience)) + audience
     payload += struct.pack(">H", len(subject)) + subject
     wire = b"sigil1." + encoded(payload)
     return "Bearer " + (wire + b"." + encoded(hmac.digest(KEY, wire, hashlib.sha256))).decode()
@@ -46,6 +49,9 @@ class RuneSession(BaseHTTPRequestHandler):
         if self.path != "/auth/session" or self.headers.get("Cookie") != COOKIE:
             self.send_error(401)
             return
+        if self.server.pause_session.is_set():
+            self.server.session_started.set()
+            self.server.release_session.wait(timeout=3)
         body = json.dumps({"sub": OPERATOR}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -53,12 +59,15 @@ class RuneSession(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/slow":
+        if self.path not in ("/slow", "/delayed"):
             self.send_error(404)
             return
         self.rfile.read(int(self.headers["Content-Length"]))
-        self.server.step_started.set()
-        self.server.release_step.wait(timeout=5)
+        if self.path == "/delayed":
+            time.sleep(1.3)
+        else:
+            self.server.step_started.set()
+            self.server.release_step.wait(timeout=5)
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()
@@ -131,7 +140,7 @@ def service(binary, arguments, work, **environment):
                 process.wait()
 
 
-def exercise(proxy, argus, fixture):
+def exercise(proxy, orchestra, argus, fixture):
     viewer = {"Authorization": bearer(VIEWER)}
     operator = {"Authorization": bearer(OPERATOR)}
     cookie = {"Cookie": COOKIE}
@@ -146,6 +155,18 @@ def exercise(proxy, argus, fixture):
     expect(401, "/dashboard")
     expect(401, "/api/v1/portal", cookie)
     expect(401, "/api/v1/portal", {"Authorization": bearer(OPERATOR, "wrong-audience")})
+    expect(401, "/api/v1/portal", {"Authorization": bearer(OPERATOR, expired=True)})
+    expect(401, "/api/v1/portal", {"Authorization": "Basic dGVzdDp0ZXN0"})
+    conn = http.client.HTTPConnection(HOST, proxy, timeout=10)
+    try:
+        conn.putrequest("GET", "/api/v1/portal")
+        conn.putheader("Authorization", operator["Authorization"])
+        conn.putheader("Authorization", operator["Authorization"])
+        conn.endheaders()
+        response = conn.getresponse()
+        assert response.status == 401, (response.status, response.read())
+    finally:
+        conn.close()
     expect(403, "/api/v1/portal", {"Authorization": bearer("u" + "33" * 16)})
     expect(403, "/api/v1/workflows", viewer, "POST", {})
     expect(403, "/api/v1/workflows/demo", viewer, "PUT", {})
@@ -163,6 +184,22 @@ def exercise(proxy, argus, fixture):
     }
     assert json.loads(expect(201, "/api/v1/workflows", operator, "POST", definition)) == definition
     assert json.loads(expect(200, "/api/v1/workflows/demo", viewer)) == definition
+    expect(400, "/api/v1/workflows/other", operator, "PUT", definition)
+    expect(400, "/api/v1/workflows/invalid/id", operator, "PUT", definition)
+    expect(400, "/api/v1/workflows/invalid/id", viewer)
+
+    # Rune cannot complete until a separate authenticated state read returns.
+    fixture.pause_session.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(request, orchestra, "/dashboard", cookie)
+        try:
+            assert fixture.session_started.wait(timeout=5), "Rune session lookup did not start"
+            expect(200, "/api/v1/workflows/demo", viewer)
+            assert not pending.done(), "Rune session lookup blocked other portal requests"
+        finally:
+            fixture.pause_session.clear()
+            fixture.release_session.set()
+        assert pending.result()[0] == 200
     definition["steps"][0]["timeout_seconds"] = 20
     expect(200, "/api/v1/workflows/demo", operator, "PUT", definition)
     assert json.loads(expect(200, "/api/v1/workflows/demo", viewer)) == definition
@@ -178,6 +215,23 @@ def exercise(proxy, argus, fixture):
     )
     expect(409, "/api/v1/runs/run-1/cancel", operator, "POST", {})
     expect(404, "/api/v1/runs/missing/cancel", operator, "POST", {})
+
+    delayed_definition = {
+        "workflow_id": "delayed",
+        "steps": [{
+            "step_id": "sleep",
+            "target": {"type": "http", "url": f"http://{HOST}:{fixture.server_port}/delayed"},
+            "timeout_seconds": 3,
+            "retry": {"max_retries": 0},
+        }],
+    }
+    expect(201, "/api/v1/workflows", operator, "POST", delayed_definition)
+    expect(201, "/api/v1/runs", operator, "POST", {"workflow_id": "delayed", "run_id": "wait-for-http"})
+    wait_for(
+        lambda: json.loads(expect(200, "/api/v1/runs/wait-for-http", viewer))["state"],
+        lambda state: state == "succeeded",
+        timeout=8,
+    )
 
     slow_definition = {
         "workflow_id": "slow",
@@ -221,6 +275,18 @@ def exercise(proxy, argus, fixture):
     assert "部品の死活状態（Argus）" in html and "実行中の Run（Argus 集計）" in html
     assert "&lt;script&gt;test-source&lt;/script&gt;" in html
     assert "<script>test-source</script>" not in html
+    conn = http.client.HTTPConnection(HOST, proxy, timeout=10)
+    try:
+        conn.request("GET", "/dashboard", headers=cookie)
+        response = conn.getresponse()
+        assert response.status == 200
+        policy = response.getheader("Content-Security-Policy")
+        script = re.search(rb"<script>(.*?)</script>", response.read(), re.S).group(1)
+        digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
+        script_src = next(value.strip() for value in policy.split(";") if value.strip().startswith("script-src "))
+        assert script_src == f"script-src 'sha256-{digest}'"
+    finally:
+        conn.close()
 
 
 def main(orchestra_binary, sigix_binary, argus_binary):
@@ -228,6 +294,9 @@ def main(orchestra_binary, sigix_binary, argus_binary):
         work = Path(directory)
         orchestra, proxy, argus = free_ports(3)
         rune = stack.enter_context(ThreadingHTTPServer((HOST, 0), RuneSession))
+        rune.pause_session = threading.Event()
+        rune.session_started = threading.Event()
+        rune.release_session = threading.Event()
         rune.step_started = threading.Event()
         rune.release_step = threading.Event()
         thread = threading.Thread(target=rune.serve_forever, daemon=True)
@@ -252,7 +321,7 @@ def main(orchestra_binary, sigix_binary, argus_binary):
         }))
         stack.enter_context(service(sigix_binary, [f"[--config={config}]"], work))
         wait_for(lambda: request(proxy, "/"), lambda response: response[0] == 401)
-        exercise(proxy, argus, rune)
+        exercise(proxy, orchestra, argus, rune)
 
 
 if __name__ == "__main__":

@@ -932,6 +932,16 @@ impl Run {
     ensures none
     effects none
   {
+    let elapsed_ms = now_ms - self.since_ms;
+    return self.complete_with_elapsed(index, attempt, outcome, now_ms, elapsed_ms);
+  }
+
+  pub fn complete_with_elapsed(self: &mut Run, index: Int, attempt: Int, outcome: Outcome, now_ms: Int, elapsed_ms: Int) -> Result<Bool, RunError>
+    intent "Apply a completion using the measured attempt duration and the supplied transition timestamp."
+    requires none
+    ensures none
+    effects none
+  {
     if now_ms < self.last_ms {
       return Err(RunError.InvalidTime);
     }
@@ -946,7 +956,7 @@ impl Run {
     }
     let step = self.steps.get(index).map(|value| value.clone()).ok_or(RunError.StaleAttempt)?;
     self.last_ms = now_ms;
-    if now_ms - self.since_ms >= step.timeout_ms {
+    if elapsed_ms >= step.timeout_ms {
       self.fail(&step, Failure.Timeout, true, now_ms);
       return Ok(false);
     }

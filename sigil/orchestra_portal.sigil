@@ -9,7 +9,6 @@ use orchestra.Run;
 use orchestra.RunState;
 use orchestra.StepState;
 use orchestra.Target;
-use orchestra.Workflow;
 use orchestra.parse_workflow;
 use orchestra.valid_identifier;
 use orchestra_auth.Action;
@@ -22,7 +21,7 @@ use orchestra_auth.session_id_from_cookie;
 use orchestra_persistence.OrchestraStore;
 use orchestra_persistence.OrchestraStoreError;
 use orchestra_persistence.cancel_run;
-use orchestra_persistence.complete_step;
+use orchestra_persistence.complete_step_with_elapsed;
 use orchestra_persistence.create_run;
 use orchestra_persistence.find_live_runs;
 use orchestra_persistence.get_run_info;
@@ -57,23 +56,20 @@ use rune_auth.hex;
 use summon_core.json_escape_str;
 
 pub struct OrchestraPortal {
-  auth: AuthConfig,
   store: OrchestraStore,
   pm: ProcessManager,
   telemetry: Telemetry,
   runs: List<Run>,
   next_run: Int,
-  argus_port: Int,
-  rune_port: Int,
 }
 
-pub fn new_orchestra_portal(auth: AuthConfig, store: OrchestraStore, pm: ProcessManager, telemetry: Telemetry, argus_port: Int, rune_port: Int) -> OrchestraPortal
+pub fn new_orchestra_portal(store: OrchestraStore, pm: ProcessManager, telemetry: Telemetry) -> OrchestraPortal
   intent "Create an orchestra portal and REST API instance."
   requires none
   ensures none
   effects none
 {
-  return OrchestraPortal { auth: auth, store: store, pm: pm, telemetry: telemetry, runs: List.new(), next_run: 0, argus_port: argus_port, rune_port: rune_port };
+  return OrchestraPortal { store: store, pm: pm, telemetry: telemetry, runs: List.new(), next_run: 0 };
 }
 
 fn starts_with(haystack: &String, prefix: &String) -> Bool
@@ -184,7 +180,8 @@ fn html_response(status: Int, body: String) -> HttpResponse
   ensures none
   effects none
 {
-  return HttpResponse.new(status, body.as_bytes()).with_header(&"content-type", &"text/html; charset=utf-8".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"content-security-policy", &"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'".as_bytes());
+  // The script hash covers the inline JavaScript in render_dashboard_html.
+  return HttpResponse.new(status, body.as_bytes()).with_header(&"content-type", &"text/html; charset=utf-8".as_bytes()).with_header(&"cache-control", &"no-store".as_bytes()).with_header(&"content-security-policy", &"default-src 'none'; script-src 'sha256-2o0vG2c1ibEMIexCrjrUQdKgrTh3rQqewVErFM3fEyo='; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'".as_bytes());
 }
 
 fn unauthorized_response() -> HttpResponse
@@ -205,11 +202,11 @@ fn forbidden_response() -> HttpResponse
   return json_response(403, "{\"error\":\"forbidden\"}".clone());
 }
 
-fn authenticate_request(config: &AuthConfig, request: &HttpRequest, now_ms: Int, allow_cookie: Bool, validate_session: fn(&Bytes) -> Option<String>) -> Result<String, AuthFailure>
+fn authenticate_request(config: &AuthConfig, request: &HttpRequest, now_ms: Int, allow_cookie: Bool, rune_port: Int) -> Result<String, AuthFailure>
   intent "Authenticate caller by Bearer token or session cookie."
   requires none
   ensures none
-  effects of(validate_session)
+  effects clock, net.client, task
 {
   let headers = request.headers();
   let mut authorization_count = 0;
@@ -232,7 +229,7 @@ fn authenticate_request(config: &AuthConfig, request: &HttpRequest, now_ms: Int,
     return authenticate_bearer(&config, request.header(&"authorization"), now_ms / 1000);
   }
   let cookie = request.header(&"cookie").ok_or(AuthFailure.Unauthorized)?;
-  return validate_session(&cookie).ok_or(AuthFailure.Unauthorized);
+  return rune_session_subject(rune_port, &cookie).ok_or(AuthFailure.Unauthorized);
 }
 
 fn run_state_str(run_st: &RunState) -> String
@@ -251,32 +248,57 @@ fn run_state_str(run_st: &RunState) -> String
   };
 }
 
-fn render_components_json(pm: &mut ProcessManager) -> String
-  intent "Render components JSON list."
+struct ComponentSnapshot {
+  name: String,
+  status: String,
+  restarts: Int,
+}
+
+fn snapshot_components(pm: &mut ProcessManager) -> List<ComponentSnapshot>
+  intent "Copy the component status needed by the portal responses."
   requires none
   ensures none
   effects none
 {
-  let components = component_names(&pm);
+  let names = component_names(&pm);
+  let mut components = List.new();
+  let mut i = 0;
+  while i < names.len() {
+    match names.get(i) {
+      Some(name) => {
+        let status = match component_state(&pm, &name) {
+          Ok(value) => state_name(&value),
+          Err(_) => "stopped".clone(),
+        };
+        components.push(ComponentSnapshot { name: name.clone(), status: status, restarts: restart_count(&mut pm, &name) });
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return components;
+}
+
+fn render_components_json(components: &List<ComponentSnapshot>) -> String
+  intent "Render the component snapshot as a JSON list."
+  requires none
+  ensures none
+  effects none
+{
   let mut out = "[".as_bytes();
   let mut i = 0;
   while i < components.len() {
     match components.get(i) {
-      Some(name) => {
+      Some(component) => {
         if i > 0 {
           out.push(44);
         }
-        let st = match component_state(&pm, &name) {
-          Ok(s) => state_name(&s),
-          Err(_) => "stopped".clone(),
-        };
-        let restarts = restart_count(&mut pm, &name);
         out.extend(&"{\"name\":\"".as_bytes());
-        out.extend(&json_escape_str(&name));
+        out.extend(&json_escape_str(&component.name));
         out.extend(&"\",\"state\":\"".as_bytes());
-        out.extend(&st.as_bytes());
+        out.extend(&component.status.as_bytes());
         out.extend(&"\",\"restarts\":".as_bytes());
-        out.extend(&decimal_text(restarts).as_bytes());
+        out.extend(&decimal_text(component.restarts).as_bytes());
         out.push(125);
       }
       None => {}
@@ -307,18 +329,18 @@ fn argus_query(port: Int, path: &String) -> String
   return "null";
 }
 
-pub fn render_portal_json(portal: &mut OrchestraPortal) -> String
+fn render_portal_json(components: &List<ComponentSnapshot>, argus_port: Int) -> String
   intent "Combine the process manager and Argus query API data."
   requires none
   ensures none
   effects clock, net.client, task
 {
-  let components = render_components_json(&mut portal.pm);
-  let logs = argus_query(portal.argus_port, &"/api/logs?limit=20");
-  let metrics = argus_query(portal.argus_port, &"/api/metrics?component=sigil-orchestra&name=orchestra_active_runs");
-  let health = argus_query(portal.argus_port, &"/api/components");
+  let component_json = render_components_json(&components);
+  let logs = argus_query(argus_port, &"/api/logs?limit=20");
+  let metrics = argus_query(argus_port, &"/api/metrics?component=sigil-orchestra&name=orchestra_active_runs");
+  let health = argus_query(argus_port, &"/api/components");
   let mut out = "{\"components\":".as_bytes();
-  out.extend(&components.as_bytes());
+  out.extend(&component_json.as_bytes());
   out.extend(&",\"logs\":".as_bytes());
   out.extend(&logs.as_bytes());
   out.extend(&",\"metrics\":".as_bytes());
@@ -352,15 +374,15 @@ fn append_html(out: &mut Bytes, text: &String)
   }
 }
 
-pub fn render_dashboard_html(portal: &mut OrchestraPortal, role: &Role) -> String
+fn render_dashboard_html(components: &List<ComponentSnapshot>, role: &Role, argus_port: Int) -> String
   intent "Render Magic Circle integrated dashboard Web UI."
   requires none
   ensures none
   effects clock, net.client, task
 {
-  let logs = argus_query(portal.argus_port, &"/api/logs?limit=20");
-  let metrics = argus_query(portal.argus_port, &"/api/metrics?component=sigil-orchestra&name=orchestra_active_runs");
-  let health = argus_query(portal.argus_port, &"/api/components");
+  let logs = argus_query(argus_port, &"/api/logs?limit=20");
+  let metrics = argus_query(argus_port, &"/api/metrics?component=sigil-orchestra&name=orchestra_active_runs");
+  let health = argus_query(argus_port, &"/api/components");
   let mut out = "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Sigil Orchestra 総合監視ポータル</title>".as_bytes();
   out.extend(&"<style>body{background:#0a0e1a;color:#e2e8f0;font-family:sans-serif;margin:20px;}\n".as_bytes());
   out.extend(&"main{max-width:72rem;margin:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}form{display:flex;flex-wrap:wrap;gap:0.6rem;margin-bottom:0.8rem}input,button{font:inherit}\n".as_bytes());
@@ -371,28 +393,22 @@ pub fn render_dashboard_html(portal: &mut OrchestraPortal, role: &Role) -> Strin
   out.extend(&"</style></head><body><main><h1>Sigil Orchestra 総合監視ポータル</h1>\n".as_bytes());
 
   out.extend(&"<div class=\"panel\"><h2>監視対象部品一覧</h2><div style=\"display:flex;flex-wrap:wrap;\">".as_bytes());
-  let components = component_names(&portal.pm);
   let mut j = 0;
   while j < components.len() {
     match components.get(j) {
-      Some(name) => {
-        let st = match component_state(&portal.pm, &name) {
-          Ok(s) => state_name(&s),
-          Err(_) => "stopped".clone(),
-        };
-        let restarts = restart_count(&mut portal.pm, &name);
+      Some(component) => {
         out.extend(&"<div class=\"node ".as_bytes());
-        if st == "running" {
+        if component.status == "running" {
           out.extend(&"healthy".as_bytes());
         } else {
           out.extend(&"stopped".as_bytes());
         }
         out.extend(&"\"><strong>".as_bytes());
-        append_html(&mut out, &name);
+        append_html(&mut out, &component.name);
         out.extend(&"</strong> [".as_bytes());
-        out.extend(&st.as_bytes());
+        out.extend(&component.status.as_bytes());
         out.extend(&"] (再起動: ".as_bytes());
-        out.extend(&decimal_text(restarts).as_bytes());
+        out.extend(&decimal_text(component.restarts).as_bytes());
         out.extend(&")</div>".as_bytes());
       }
       None => {}
@@ -428,9 +444,12 @@ fn put_definition(portal: &mut OrchestraPortal, body: &Bytes, existing: &Option<
   match parse_workflow(&body) {
     Ok(workflow) => {
       let updated = existing.is_some();
-      let saved = match existing {
-        Some(id) => replace_definition(&mut portal, &workflow, &body, &id, now_ms),
-        None => save_workflow(&mut portal.store, &workflow, &body, now_ms),
+      if updated && existing != Some(workflow.workflow_id()) {
+        return json_response(400, "{\"error\":\"workflow_id_mismatch\"}");
+      }
+      let saved = match updated {
+        true => replace_workflow(&mut portal.store, &workflow, &body, now_ms),
+        false => save_workflow(&mut portal.store, &workflow, &body, now_ms),
       };
       match saved {
         Ok(_) => {
@@ -461,78 +480,15 @@ fn put_definition(portal: &mut OrchestraPortal, body: &Bytes, existing: &Option<
   return json_response(400, "{\"error\":\"invalid_workflow\"}");
 }
 
-fn replace_definition(portal: &mut OrchestraPortal, workflow: &Workflow, body: &Bytes, id: &String, now_ms: Int) -> Result<Bool, OrchestraStoreError>
-  intent "Apply updates only to a matching workflow ID."
+fn handle_api_http(portal: &mut OrchestraPortal, auth: &AuthConfig, subject: &String, request: &HttpRequest, path: &String, now_ms: Int) -> HttpResponse
+  intent "Handle authenticated REST API requests and serialize access to durable state."
   requires none
   ensures none
   effects fs
 {
-  if workflow.workflow_id() != id {
-    return Err(OrchestraStoreError.ConflictingDefinition);
-  }
-  return replace_workflow(&mut portal.store, &workflow, &body, now_ms);
-}
-
-pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, now_ms: Int, validate_session: fn(&Bytes) -> Option<String>) -> HttpResponse
-  intent "Handle HTTP requests for the orchestra RESTful API and dashboard portal."
-  requires none
-  ensures none
-  effects of(validate_session), clock, fs, net.client, task
-{
   let method = request.method();
-  let raw_path = request.path().to_string_utf8().unwrap_or("");
-  let dashboard_action = starts_with(&raw_path, &"/dashboard/api/v1/");
-  let mut path = raw_path.clone();
-  if dashboard_action {
-    path = path_sub(&raw_path, 10, 0);
-  }
-
-  let mut subject = "".clone();
-  match authenticate_request(&portal.auth, &request, now_ms, dashboard_action || path == "/" || path == "/dashboard", validate_session) {
-    Ok(s) => {
-      subject = s;
-    }
-    Err(_) => {
-      return unauthorized_response();
-    }
-  }
-
-  if dashboard_action && (method != "POST" || request.header(&"x-orchestra-action") != Some("1".as_bytes())) {
-    return forbidden_response();
-  }
-
-  if path == "/" || path == "/dashboard" {
-    if method != "GET" {
-      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
-    }
-    match authorize(&portal.auth, &subject, &Action.ViewDashboard) {
-      Ok(role) => {
-        let html = render_dashboard_html(&mut portal, &role);
-        return html_response(200, html);
-      }
-      Err(_) => {
-        return forbidden_response();
-      }
-    }
-  }
-
-  if path == "/api/v1/portal" {
-    if method != "GET" {
-      return json_response(405, "{\"error\":\"method_not_allowed\"}".clone());
-    }
-    match authorize(&portal.auth, &subject, &Action.ViewDashboard) {
-      Ok(_) => {
-        let json_str = render_portal_json(&mut portal);
-        return json_response(200, json_str);
-      }
-      Err(_) => {
-        return forbidden_response();
-      }
-    }
-  }
-
   if path == "/api/v1/workflows" && method == "POST" {
-    if authorize(&portal.auth, &subject, &Action.ManageDefinitions).is_err() {
+    if authorize(&auth, &subject, &Action.ManageDefinitions).is_err() {
       return forbidden_response();
     }
     return put_definition(&mut portal, &request.body(), &None, now_ms);
@@ -541,14 +497,20 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
   if starts_with(&path, &"/api/v1/workflows/") {
     let id = path_sub(&path, 18, 0);
     if method == "PUT" {
-      if authorize(&portal.auth, &subject, &Action.ManageDefinitions).is_err() {
+      if authorize(&auth, &subject, &Action.ManageDefinitions).is_err() {
         return forbidden_response();
+      }
+      if !valid_identifier(&id) {
+        return json_response(400, "{\"error\":\"invalid_workflow_id\"}");
       }
       return put_definition(&mut portal, &request.body(), &Some(id), now_ms);
     }
     if method == "GET" {
-      if authorize(&portal.auth, &subject, &Action.QueryState).is_err() {
+      if authorize(&auth, &subject, &Action.QueryState).is_err() {
         return forbidden_response();
+      }
+      if !valid_identifier(&id) {
+        return json_response(400, "{\"error\":\"invalid_workflow_id\"}");
       }
       return match load_workflow(&mut portal.store, &id) {
         Ok(workflow) => json_response(200, workflow.definition_json().unwrap_or(Bytes.new()).to_string_utf8().unwrap_or("{}")),
@@ -561,7 +523,7 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
 
   if path == "/api/v1/runs" {
     if method == "POST" {
-      if authorize(&portal.auth, &subject, &Action.ControlRuns).is_err() {
+      if authorize(&auth, &subject, &Action.ControlRuns).is_err() {
         return forbidden_response();
       }
       let body = request.body();
@@ -616,7 +578,7 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
     let cancel_suffix = "/cancel";
     if ends_with(&path, &cancel_suffix) {
       if method == "POST" {
-        match authorize(&portal.auth, &subject, &Action.ControlRuns) {
+        match authorize(&auth, &subject, &Action.ControlRuns) {
           Ok(_) => {
             let run_id = path_sub(&path, 13, 7);
             return cancel_portal_run(&mut portal, &run_id, now_ms);
@@ -630,7 +592,7 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
     }
 
     if method == "GET" {
-      match authorize(&portal.auth, &subject, &Action.QueryState) {
+      match authorize(&auth, &subject, &Action.QueryState) {
         Ok(_) => {
           let run_id = path_sub(&path, 13, 0);
           match get_run_info(&mut portal.store, &run_id) {
@@ -657,9 +619,10 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
 
   if path == "/api/v1/components" {
     if method == "GET" {
-      match authorize(&portal.auth, &subject, &Action.QueryState) {
+      match authorize(&auth, &subject, &Action.QueryState) {
         Ok(_) => {
-          let json_str = render_components_json(&mut portal.pm);
+          let components = snapshot_components(&mut portal.pm);
+          let json_str = render_components_json(&components);
           let mut out = "{\"components\":".as_bytes();
           out.extend(&json_str.as_bytes());
           out.push(125);
@@ -677,7 +640,7 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
     if method != "POST" {
       return json_response(405, "{\"error\":\"method_not_allowed\"}");
     }
-    if authorize(&portal.auth, &subject, &Action.ControlComponents).is_err() {
+    if authorize(&auth, &subject, &Action.ControlComponents).is_err() {
       return forbidden_response();
     }
     let mut suffix_bytes = 0;
@@ -717,29 +680,105 @@ pub fn handle_portal_http(portal: &mut OrchestraPortal, request: &HttpRequest, n
   return json_response(404, "{\"error\":\"not_found\"}".clone());
 }
 
-pub fn handle_orchestra_http(portal: &mut OrchestraPortal, request: &HttpRequest, now_ms: Int) -> HttpResponse
-  intent "Handle private HTTP traffic from sigix using Rune Auth session introspection."
+fn rune_session_subject(port: Int, cookie: &Bytes) -> Option<String>
+  intent "Read the subject of an active session from Rune Auth."
+  requires none
+  ensures none
+  effects clock, net.client, task
+{
+  let id = session_id_from_cookie(&cookie)?;
+  let mut value = "__Host-sigil_session=".as_bytes();
+  value.extend(&hex(&id.expose()));
+  let response = request_upstream(port, &"GET", &"/auth/session", &Some(value), &Bytes.new())?;
+  if response.status() != 200 {
+    return None;
+  }
+  // The pinned Rune Auth's rune_http.handle_session returns the user subject as "sub".
+  return json_extract_string(&response.body(), &"sub");
+}
+
+fn portal_snapshot(lock: &Lock<OrchestraPortal>) -> Option<List<ComponentSnapshot>>
+  intent "Take a component snapshot and release the portal lock before fetching Argus data."
+  requires none
+  ensures none
+  effects task.share, task.suspend
+{
+  let mut held = lock.acquire().ok()?;
+  let portal = held.get_mut();
+  return Some(snapshot_components(&mut portal.pm));
+}
+
+pub fn handle_orchestra_http(lock: &Lock<OrchestraPortal>, auth: &AuthConfig, request: &HttpRequest, now_ms: Int, rune_port: Int, argus_port: Int) -> HttpResponse
+  intent "Authenticate HTTP requests and fetch dashboard data without holding the portal lock during upstream I/O."
   requires none
   ensures none
   effects clock, fs, net.client, task
 {
-  let port = portal.rune_port;
-  return handle_portal_http(&mut portal, &request, now_ms, move |cookie| {
-    let id = session_id_from_cookie(&cookie)?;
-    let mut value = "__Host-sigil_session=".as_bytes();
-    value.extend(&hex(&id.expose()));
-    let response = request_upstream(port, &"GET", &"/auth/session", &Some(value), &Bytes.new())?;
-    if response.status() != 200 {
-      return None;
+  let raw_path = request.path().to_string_utf8().unwrap_or("");
+  let dashboard_action = starts_with(&raw_path, &"/dashboard/api/v1/");
+  let path = match dashboard_action {
+    true => path_sub(&raw_path, 10, 0),
+    false => raw_path,
+  };
+  let dashboard_page = path == "/" || path == "/dashboard";
+  let mut subject = "";
+  match authenticate_request(&auth, &request, now_ms, dashboard_action || dashboard_page, rune_port) {
+    Ok(value) => {
+      subject = value;
     }
-    return json_extract_string(&response.body(), &"sub");
-  });
+    Err(_) => {
+      return unauthorized_response();
+    }
+  }
+  let method = request.method();
+  if dashboard_action && (method != "POST" || request.header(&"x-orchestra-action") != Some("1".as_bytes())) {
+    return forbidden_response();
+  }
+  if dashboard_page || path == "/api/v1/portal" {
+    if method != "GET" {
+      return json_response(405, "{\"error\":\"method_not_allowed\"}");
+    }
+    match authorize(&auth, &subject, &Action.ViewDashboard) {
+      Ok(role) => {
+        match portal_snapshot(&lock) {
+          Some(components) => {
+            if dashboard_page {
+              return html_response(200, render_dashboard_html(&components, &role, argus_port));
+            }
+            return json_response(200, render_portal_json(&components, argus_port));
+          }
+          None => {}
+        }
+      }
+      Err(_) => {
+        return forbidden_response();
+      }
+    }
+  } else {
+    match lock.acquire() {
+      Ok(guard) => {
+        let mut held = guard;
+        return handle_api_http(held.get_mut(), &auth, &subject, &request, &path, now_ms);
+      }
+      Err(_) => {}
+    }
+  }
+  return HttpResponse.new(503, Bytes.new());
+}
+
+pub fn report_worker_error(portal: &mut OrchestraPortal, now_ms: Int, event: &String)
+  intent "Queue a fixed worker failure event for Argus."
+  requires none
+  ensures none
+  effects none
+{
+  let _ = emit_log(&mut portal.telemetry, now_ms, Level.Error, &event, &List.new());
 }
 
 pub struct Work {
   run_id: String,
   dispatch: Dispatch,
-  started: Int,
+  started_ns: Option<Int>,
   input: Bytes,
 }
 
@@ -882,7 +921,7 @@ pub fn next_work(portal: &mut OrchestraPortal, now_ms: Int) -> Result<Option<Wor
   intent "Poll one live run in rotation and persist its dispatch before handing it to the worker."
   requires none
   ensures none
-  effects fs
+  effects clock, fs
 {
   if portal.runs.is_empty() {
     return Ok(None);
@@ -893,6 +932,7 @@ pub fn next_work(portal: &mut OrchestraPortal, now_ms: Int) -> Result<Option<Wor
     Some(run) => {
       let id = run.run_id();
       let status = run.status();
+      let started_ns = clock.monotonic_nanos();
       match poll_run(&mut portal.store, &mut run, now_ms)? {
         Some(dispatch) => {
           if status == RunState.Pending {
@@ -903,7 +943,7 @@ pub fn next_work(portal: &mut OrchestraPortal, now_ms: Int) -> Result<Option<Wor
           }
           let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &"step_started", &List.new());
           let input = work_input(&mut portal, &id, dispatch.index())?;
-          return Ok(Some(Work { run_id: id, dispatch: dispatch, started: now_ms, input: input }));
+          return Ok(Some(Work { run_id: id, dispatch: dispatch, started_ns: started_ns, input: input }));
         }
         None => {
           record_terminal(&mut portal, index, now_ms);
@@ -921,7 +961,7 @@ pub fn finish_work(portal: &mut OrchestraPortal, work: &Work, outcome: Outcome, 
   intent "Commit a correlated step result before reporting it in telemetry."
   requires none
   ensures none
-  effects fs
+  effects clock, fs
 {
   let index = find_run(&portal, &work.run_id);
   if index < 0 {
@@ -929,7 +969,12 @@ pub fn finish_work(portal: &mut OrchestraPortal, work: &Work, outcome: Outcome, 
   }
   match portal.runs.get_mut(index) {
     Some(run) => {
-      let updated = complete_step(&mut portal.store, &mut run, work.dispatch.index(), work.dispatch.attempt_number(), outcome, now_ms)?;
+      let elapsed_ns = match (work.started_ns.clone(), clock.monotonic_nanos()) {
+        (Some(start), Some(end)) => Some(end - start),
+        _ => None,
+      };
+      let elapsed_ms = elapsed_ns.clone().map(|nanos| nanos / 1000000).unwrap_or(now_ms - run.elapsed_since_ms());
+      let updated = complete_step_with_elapsed(&mut portal.store, &mut run, work.dispatch.index(), work.dispatch.attempt_number(), outcome, now_ms, elapsed_ms)?;
       let event = match run.step_state(work.dispatch.index()) {
         Some(StepState.Succeeded) => "step_succeeded",
         _ => "step_failed",
@@ -940,7 +985,12 @@ pub fn finish_work(portal: &mut OrchestraPortal, work: &Work, outcome: Outcome, 
         Target.Http(_) => "http",
         Target.Process(_, _) => "process",
       };
-      let _ = observe_step(&mut portal.telemetry, &target, to_float(now_ms - work.started) / 1000.0);
+      match elapsed_ns {
+        Some(nanos) => {
+          let _ = observe_step(&mut portal.telemetry, &target, to_float(nanos) / 1000000000.0);
+        }
+        _ => {}
+      }
       let _ = emit_log(&mut portal.telemetry, now_ms, Level.Info, &event, &List.new());
       record_terminal(&mut portal, index, now_ms);
       return Ok(updated);
