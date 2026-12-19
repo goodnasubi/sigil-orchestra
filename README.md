@@ -1,4 +1,11 @@
 # sigil-orchestra
+
+> **English summary** — Container orchestration (Kubernetes-like) built on Sigil: workflow definitions and state machines for coordinating Sigil components.
+>
+> Stage 1 (workflow definition and state machine, in-memory) implemented per ADR 0072; see the Japanese README for the current scope.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
 Container orchestration (Kubernetes-like) built on Sigil
 
 ## ドキュメント
